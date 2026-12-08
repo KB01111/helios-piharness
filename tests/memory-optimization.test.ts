@@ -536,6 +536,16 @@ describe("Helios optimized memory architecture", () => {
 				docContent: "Well-known shipping lanes near the coast.",
 			});
 			expect(midWord).toBe(0);
+			// Positive control: a whole-token match must still score > 0, so a matcher that returns no matches for
+			// every document cannot pass the mid-word check above.
+			const wholeWord = calibrateLexicalScore({
+				bm25Magnitude: 0,
+				query: "What luxury yacht do I own?",
+				queryTokens: tokenizeQuery("What luxury yacht do I own?"),
+				docKey: "notes.general",
+				docContent: "Luxury yacht maintenance log.",
+			});
+			expect(wholeWord).toBeGreaterThan(0);
 
 			// PascalCase brands stay one token in queries; lower-initial camelCase identifiers split for prose recall
 			const tsTokens = tokenizeQuery("TypeScript repositories");
@@ -551,6 +561,12 @@ describe("Helios optimized memory architecture", () => {
 			// calibrateCosine suppresses near-floor noise and hits 1.0 at ceiling; fusion preserves ordering above ceiling
 			expect(calibrateCosine(0.64, 0.618, 0.773)).toBeLessThan(0.15);
 			expect(calibrateCosine(0.773, 0.618, 0.773)).toBeCloseTo(1, 6);
+			// Interior cosines must stay positively ranked and strictly increase (a step function returning 0 below the
+			// ceiling and 1 at it would still pass the endpoint assertions above).
+			const interiorLow = calibrateCosine(0.68, 0.618, 0.773);
+			const interiorHigh = calibrateCosine(0.72, 0.618, 0.773);
+			expect(interiorLow).toBeGreaterThan(0);
+			expect(interiorHigh).toBeGreaterThan(interiorLow);
 
 			// fuseRetrievalSignals must stay strictly monotonic above ceiling and when adding graph/temporal signals above 0.85
 			const opts = resolveRankingOptions();
@@ -779,6 +795,9 @@ describe("Helios optimized memory architecture", () => {
 				// Raw SQL mutation on longterm_memories MUST invalidate caches immediately
 				appDb.db.prepare("UPDATE longterm_memories SET content = 'Project Beta runs on Go.' WHERE id = ?").run(m.id);
 				expect(internal.vectorStamp()).not.toBe(stampBefore);
+				// The graph cache is keyed off the same memory revision: a stale graph stamp would keep serving
+				// pre-mutation entity links forever.
+				expect(internal.graphStamp()).not.toBe(graphStampBefore);
 				const afterRawSql = await memory.search(T, U, "QueryA");
 				expect(afterRawSql).toHaveLength(0);
 			} finally {
@@ -811,6 +830,26 @@ describe("Helios optimized memory architecture", () => {
 				docContent: "Replaced the racecar battery last winter.",
 			});
 			expect(exactPhrase).toBeGreaterThan(midWordPhrase);
+			// Equal token coverage with the phrase in reverse order: only the exact-phrase bonus can separate them,
+			// so this fails if the bonus is dropped entirely.
+			const reorderedPhrase = calibrateLexicalScore({
+				bm25Magnitude: 0,
+				query: "car battery",
+				queryTokens: tokenizeQuery("car battery"),
+				docKey: "notes.auto",
+				docContent: "Replaced the battery before the car last winter.",
+			});
+			expect(exactPhrase).toBeGreaterThan(reorderedPhrase);
+			// Same token coverage as midWordPhrase but without the raw "car battery" substring: bounded matching must
+			// score them identically, while an unbounded haystack.includes would wrongly boost "racecar battery".
+			const noPhraseSubstring = calibrateLexicalScore({
+				bm25Magnitude: 0,
+				query: "car battery",
+				queryTokens: tokenizeQuery("car battery"),
+				docKey: "notes.auto",
+				docContent: "Replaced the racecar | battery last winter.",
+			});
+			expect(midWordPhrase).toBe(noPhraseSubstring);
 
 			// Above-ceiling monotonicity must hold even when vectorWeight === 1
 			const opts = resolveRankingOptions({ vectorWeight: 1 });
@@ -830,7 +869,8 @@ describe("Helios optimized memory architecture", () => {
 			);
 			expect(cos95).toBeGreaterThan(cos90);
 
-			// Long unconsolidated episode (> 5,000-char user message) must still match keywords in assistantSummary
+			// Long unconsolidated episode (user message alone exceeds the 40,000-char split-index budget) must still
+			// match keywords in assistantSummary via the per-field indexing branch
 			const appDb = AppDatabase.open({ dbPath: ":memory:" });
 			try {
 				const memory = new SqliteMemoryService(appDb);
@@ -839,7 +879,7 @@ describe("Helios optimized memory architecture", () => {
 					userId: U,
 					conversationId: "conv-long",
 					runId: "run-long",
-					userMessage: `${"Background log line detailing routine metrics. ".repeat(150)}`,
+					userMessage: `${"Background log line detailing routine metrics. ".repeat(900)}`,
 					assistantSummary: "Resolved deployment ticket ZIRCON-9921 in staging.",
 					toolTrace: [],
 					frictionSignals: [],
@@ -864,7 +904,9 @@ describe("Helios optimized memory architecture", () => {
 			expect(names).not.toContain("bus");
 			expect(names).toContain("clickhouse");
 
-			// bestBridgeByMemory should pick the individually strongest seed path, not an aggregate of two weaker seeds
+			// bestBridgeByMemory should pick the individually strongest seed path, not an aggregate of two weaker seeds.
+			// The two weak seeds jointly outweigh m_s3 after degree dampening, so an aggregate-based picker would
+			// choose them, while each one individually stays below m_s3.
 			const graph = buildBipartiteGraph([
 				// Target linked to e_weak via two weaker seeds (m_s1, m_s2) AND to e_strong via one stronger seed (m_s3)
 				{ memoryId: "m_s1", entityId: "e_weak", canonicalName: "weak shared", weight: 1.0 },
@@ -876,9 +918,9 @@ describe("Helios optimized memory architecture", () => {
 			const ppr = runEntityPpr(graph, {
 				queryEntities: [],
 				seedMemories: [
-					{ memoryId: "m_s1", seedScore: 0.45 },
-					{ memoryId: "m_s2", seedScore: 0.45 },
-					{ memoryId: "m_s3", seedScore: 0.9 },
+					{ memoryId: "m_s1", seedScore: 0.7 },
+					{ memoryId: "m_s2", seedScore: 0.7 },
+					{ memoryId: "m_s3", seedScore: 0.8 },
 				],
 			});
 			const bridge = ppr.bestBridgeByMemory.get("m_target");
@@ -1103,10 +1145,22 @@ describe("Helios optimized memory architecture", () => {
 					const firstHits = await searchPromise;
 					expect(firstHits.some((h) => h.memory.id === ephemeral.id)).toBe(false);
 
+					// The post-embed scope must have been reloaded coherently: the deleted row's text may neither
+					// linger in the cached stale list nor be re-embedded by a later search.
+					const cacheInternals = memory as unknown as {
+						vectorCache: Map<string, { stale: Array<{ row: { id: string }; text: string }> }>;
+					};
+					const cachedStale = [...cacheInternals.vectorCache.values()].flatMap((scope) => scope.stale);
+					expect(cachedStale.map((entry) => entry.row.id)).not.toContain(ephemeral.id);
+					expect(cachedStale.map((entry) => entry.text).join(" ")).not.toContain("EphemeralSecret");
+
 					// Subsequent search must also remain coherent (cache not pinned to a stale stamp)
 					const secondHits = await memory.search(T, U, "FindSecret", { limit: 5 });
 					expect(secondHits.some((h) => h.memory.id === ephemeral.id)).toBe(false);
-					expect(survivor.id).toBeTruthy();
+
+					// The surviving memory must still be retrievable: a race that left the scope unusable would fail here.
+					const survivorHits = await memory.search(T, U, "Unrelated note", { limit: 5 });
+					expect(survivorHits.some((h) => h.memory.id === survivor.id)).toBe(true);
 				} finally {
 					appDb.close();
 				}
@@ -1142,6 +1196,6 @@ describe("PR #15 follow-up review regressions", () => {
 			});
 		const exact = score("Replaced the car battery last winter.");
 		expect(score("Replaced the \u{20000}car battery last winter.")).toBeLessThan(exact);
-		expect(score("Replaced the car (battery) last winter.")).toBeLessThanOrEqual(exact);
+		expect(score("Replaced the car (battery) last winter.")).toBeLessThan(exact);
 	});
 });

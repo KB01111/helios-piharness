@@ -182,9 +182,17 @@ function matchTokenInIndex(token: string, variants: readonly string[], index: Do
 	if (index.tokens.has(token)) return 1.0;
 	const stem = stemToken(token);
 	if (index.stems.has(stem)) {
-		// Prevent adverbial "-ly" stem collapse (e.g. "namely" -> "name") from getting full exact-noun credit
+		// Prevent adverbial "-ly" stem collapse (e.g. "namely" -> "name") from getting full exact-noun credit,
+		// but only when the adverbial form is the sole evidence for the stem (e.g. "names" also supplies "name").
 		if (index.tokens.has(`${stem}ly`) && !index.tokens.has(stem)) {
-			return 0.72;
+			let suppliedByOther = false;
+			for (const t of index.tokens) {
+				if (t !== `${stem}ly` && stemToken(t) === stem) {
+					suppliedByOther = true;
+					break;
+				}
+			}
+			if (!suppliedByOther) return 0.72;
 		}
 		return 0.94;
 	}
@@ -557,14 +565,15 @@ export function fuseRetrievalSignals(
 		const secondary = Math.min(lex, vec);
 		const vwShift = (opts.vectorWeight - 0.45) * 0.25;
 		const weightedLex = Math.max(0, Math.min(1, lex * (1 - vwShift)));
-		// Scale calibrated vector into [0, 0.90] up to `cal.ceiling` and add above-ceiling headroom AFTER clamping
-		// so stronger cosines (e.g. 0.95 vs 0.90) remain strictly ordered for every supported `vectorWeight` (including 1).
+		// Add above-ceiling headroom AFTER the curve so stronger cosines (e.g. 0.95 vs 0.90) remain strictly
+		// ordered for every supported `vectorWeight` (including 1).
 		const ceilingBonus =
 			signals.cosine! > cal.ceiling
 				? 0.1 * Math.min(1, (signals.cosine! - cal.ceiling) / Math.max(0.05, 1 - cal.ceiling))
 				: 0;
-		// Clamp only at 1 (not below) so sub-ceiling cosines are never flattened; `vec` is already scaled once.
-		const weightedVec = Math.max(0, Math.min(1, vec * (1 + vwShift))) + ceilingBonus;
+		// Soft-cap instead of hard-clamping at 1: the curve stays strictly increasing, so sub-ceiling cosines
+		// with different calibrated relevance can never collapse into a tie; `vec` is already scaled once.
+		const weightedVec = softCap(Math.max(0, vec * (1 + vwShift))) + ceilingBonus;
 		relevance = 0.9 * Math.max(weightedLex, weightedVec) + 0.24 * Math.min(weightedLex, weightedVec);
 		if (primary > 0 && relevance === 0) relevance = 0.85 * primary + 0.2 * secondary;
 	} else {
