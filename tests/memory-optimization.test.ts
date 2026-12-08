@@ -891,6 +891,8 @@ describe("Helios optimized memory architecture", () => {
 				"What command can I use to inspect memory?",
 				"What do I use to format TypeScript?",
 				"What should I check before upgrading Node?",
+				"What should I check before upgrading to Node?",
+				"What should I check before the upgrade?",
 			]) {
 				expect(detectHistoricalIntent(q).isHistorical, q).toBe(false);
 			}
@@ -905,6 +907,19 @@ describe("Helios optimized memory architecture", () => {
 			const bareReplacing = detectHistoricalIntent("What did I use before replacing npm?");
 			expect(bareReplacing.isHistorical).toBe(true);
 			expect(bareReplacing.excludeCurrentHintTokens).toEqual([]);
+
+			expect(detectHistoricalIntent("What did I use before bun?")).toEqual({
+				isHistorical: true,
+				excludeCurrentHintTokens: ["bun"],
+			});
+			expect(detectHistoricalIntent("Before we switched to Envoy, what handled routing?")).toEqual({
+				isHistorical: true,
+				excludeCurrentHintTokens: ["envoy"],
+			});
+			expect(detectHistoricalIntent("What did we run before upgrading to Node?")).toEqual({
+				isHistorical: true,
+				excludeCurrentHintTokens: ["node"],
+			});
 		});
 
 		it("handles unembedded prefix rows in overflow paging, corrupt/zero first vector blobs, read-only legacy scopes, partial temporal-only backfills, and concurrent forget during embed", async () => {
