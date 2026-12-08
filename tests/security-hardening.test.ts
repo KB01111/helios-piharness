@@ -418,6 +418,15 @@ describe("auth hardening", () => {
 		).toThrow(/TRUSTED_HEADERS/);
 	});
 
+	it("keeps new personal/DevOps write scopes opt-in for API keys without explicit permissions", async () => {
+		const resolve = bearerTokenAuth({ legacy: { tenantId: "t", userId: "u" } });
+		const tenant = await resolve(new Request("http://h/", { headers: { authorization: "Bearer legacy" } }));
+		expect(tenant?.permissions).toContain("memory:write");
+		for (const scope of ["personal:write", "devops:write", "github:write", "dokploy:write"]) {
+			expect(tenant?.permissions).not.toContain(scope);
+		}
+	});
+
 	it("answers 429 instead of 401 once a remote address keeps failing authentication", async () => {
 		const app = createHttpServer(stubHarness({}), {
 			auth: bearerTokenAuth(KEYS),

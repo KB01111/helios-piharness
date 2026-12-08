@@ -12,7 +12,7 @@ import {
 	ValidationError,
 } from "../contracts/errors.js";
 import type { CreateConversationInput, HarnessPort, SubmitMessageInput } from "../contracts/harness-port.js";
-import { ADMIN_PERMISSIONS, DEFAULT_PERMISSIONS, hasPermission, type TenantContext } from "../contracts/tenant-context.js";
+import { ADMIN_PERMISSIONS, DEFAULT_PERMISSIONS, READONLY_DEVOPS_PERMISSIONS, hasPermission, type TenantContext } from "../contracts/tenant-context.js";
 import type { ImprovementService } from "../learning/self-improve/service.js";
 import { createLogger, serializeError, type Logger } from "../logger.js";
 import { authFromEnv, type AuthResolver } from "./auth.js";
@@ -272,6 +272,9 @@ export function createHttpServer(harness: HarnessPort, options: HttpServerOption
 			const provided = Buffer.from(hex, "hex");
 			return provided.length === expected.length && timingSafeEqual(provided, expected);
 		};
+		// Bounded, in-process record of handled deliveries so a redelivery does not open a second conversation.
+		const seenDeliveries = new Map<string, string>();
+		const MAX_SEEN_DELIVERIES = 1000;
 
 		app.post("/webhooks/:source", async (c) => {
 			const source = (c.req.param("source") ?? "").toLowerCase();
@@ -294,10 +297,25 @@ export function createHttpServer(harness: HarnessPort, options: HttpServerOption
 				randomUUID();
 
 			const profile = webhookCfg.profile ?? "devops-triage";
+			const dedupeKey = `${source}:${deliveryId}`;
+			const previousConversationId = seenDeliveries.get(dedupeKey);
+			if (previousConversationId) {
+				return c.json(
+					{
+						accepted: true,
+						duplicate: true,
+						source,
+						event: eventName,
+						profile,
+						conversationId: previousConversationId,
+					},
+					202,
+				);
+			}
 			const tenant: TenantContext = {
 				tenantId: webhookCfg.tenantId ?? "default",
 				userId: webhookCfg.userId ?? "devops-webhook",
-				permissions: [...DEFAULT_PERMISSIONS],
+				permissions: [...DEFAULT_PERMISSIONS, ...READONLY_DEVOPS_PERMISSIONS],
 			};
 
 			const boundedPayload = rawBody.length > 8000 ? `${rawBody.slice(0, 8000)}… [truncated]` : rawBody;
@@ -305,6 +323,11 @@ export function createHttpServer(harness: HarnessPort, options: HttpServerOption
 				tenant,
 				profile,
 			});
+			seenDeliveries.set(dedupeKey, created.conversationId);
+			if (seenDeliveries.size > MAX_SEEN_DELIVERIES) {
+				const oldest = seenDeliveries.keys().next().value;
+				if (oldest !== undefined) seenDeliveries.delete(oldest);
+			}
 			const handle = await harness.submit({
 				conversationId: created.conversationId,
 				requestId: `wh:${source}:${deliveryId}`.slice(0, 128),

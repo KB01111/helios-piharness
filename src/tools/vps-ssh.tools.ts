@@ -86,6 +86,10 @@ const CATASTROPHIC_COMMAND_RULES: readonly { readonly pattern: RegExp; readonly 
 		reason: "Recursive forced deletion targeting root or critical system directories is forbidden.",
 	},
 	{
+		pattern: /\brm\b(?=[^;&|\n]*\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b)(?=[^;&|\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b)[^;&|\n]*\s+(?:\/(?:\s|$|\*|;|&&|\|\|)|~(?:\/|\s|$)|\/(?:etc|var|usr|bin|sbin|lib|lib64|boot|root|home|proc|sys|dev)(?:\/?\*?)?(?:\s|$|;|&&|\|\|))/i,
+		reason: "Recursive forced deletion targeting root or critical system directories is forbidden.",
+	},
+	{
 		pattern: /\b(?:mkfs(?:\.[a-z0-9_+-]+)?|mke2fs|wipefs|fdisk|parted|shred)\b/i,
 		reason: "Disk formatting or destructive block-device utilities are forbidden.",
 	},

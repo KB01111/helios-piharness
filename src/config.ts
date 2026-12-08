@@ -363,7 +363,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		subagentMaxDepth: parsePositiveInt(env.SUBAGENT_MAX_DEPTH, 2),
 		subagentMaxTurns: parsePositiveInt(env.SUBAGENT_MAX_TURNS, 8),
 		subagentMaxParallel: parsePositiveInt(env.SUBAGENT_MAX_PARALLEL, 4),
-		subagentTimeoutMs: parsePositiveInt(env.SUBAGENT_TIMEOUT_MS, 120_000),
+		subagentTimeoutMs: parseTimerInt(env.SUBAGENT_TIMEOUT_MS, 120_000),
 		subagentReadOnlyModel: env.SUBAGENT_READONLY_MODEL?.trim()
 			? parseModelSpec(env.SUBAGENT_READONLY_MODEL, defaultMain)
 			: undefined,
@@ -389,7 +389,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		embeddingsModel: env.EMBEDDINGS_MODEL?.trim() || undefined,
 		embeddingsDimensions:
 			env.EMBEDDINGS_DIMENSIONS?.trim() ? parsePositiveInt(env.EMBEDDINGS_DIMENSIONS, 0) || undefined : undefined,
-		embeddingsTimeoutMs: parsePositiveInt(env.EMBEDDINGS_TIMEOUT_MS, 15_000),
+		embeddingsTimeoutMs: parseTimerInt(env.EMBEDDINGS_TIMEOUT_MS, 15_000),
 		embeddingsRequired: parseBoolean(env.EMBEDDINGS_REQUIRED, false),
 		rerankEnabled: parseBoolean(env.RERANK_ENABLED, true),
 		rerankUrl: env.RERANK_URL?.trim() || undefined,
@@ -411,7 +411,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		devopsAutoApprovalPolicy: parseBoolean(env.DEVOPS_AUTO_APPROVAL_POLICY, true),
 		dokployUrl: env.DOKPLOY_URL?.trim() || undefined,
 		dokployApiKey: env.DOKPLOY_API_KEY?.trim() || undefined,
-		dokployTimeoutMs: parsePositiveInt(env.DOKPLOY_TIMEOUT_MS, 30_000),
+		dokployTimeoutMs: parseTimerInt(env.DOKPLOY_TIMEOUT_MS, 30_000),
 		githubToken: env.GITHUB_TOKEN?.trim() || undefined,
 		githubApiUrl: env.GITHUB_API_URL?.trim() || undefined,
 		githubDefaultOwner: env.GITHUB_DEFAULT_OWNER?.trim() || undefined,
@@ -422,7 +422,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		vpsSshKeyPath: env.VPS_SSH_KEY_PATH?.trim() || undefined,
 		vpsSshKnownHostsPath: env.VPS_SSH_KNOWN_HOSTS_PATH?.trim() || undefined,
 		vpsSshStrictHostKeyChecking: parseStrictHostKeyChecking(env.VPS_SSH_STRICT_HOST_KEY_CHECKING),
-		vpsSshTimeoutMs: parsePositiveInt(env.VPS_SSH_TIMEOUT_MS, 30_000),
+		vpsSshTimeoutMs: parseTimerInt(env.VPS_SSH_TIMEOUT_MS, 30_000),
 		webhookSecret: env.WEBHOOK_SECRET?.trim() || undefined,
 		webhookTenantId: env.WEBHOOK_TENANT_ID?.trim() || "default",
 		webhookUserId: env.WEBHOOK_USER_ID?.trim() || "devops-webhook",

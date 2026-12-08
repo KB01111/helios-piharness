@@ -33,6 +33,8 @@ export interface McpJsonRpcResponse {
 export interface McpTransport {
 	send(request: McpJsonRpcRequest, signal?: AbortSignal): Promise<McpJsonRpcResponse>;
 	close?(): Promise<void> | void;
+	/** Optional liveness probe: `false` means a respawned transport needs a fresh `initialize`. */
+	alive?(): boolean;
 }
 
 export interface McpToolAnnotations {
@@ -281,7 +283,6 @@ export class StdioMcpTransport implements McpTransport {
 	private closed = false;
 	private stdoutChunks: Buffer[] = [];
 	private stdoutBufferedBytes = 0;
-	private stderrTail = "";
 	private readonly pending = new Map<string, PendingStdioRequest>();
 
 	constructor(options: StdioMcpTransportOptions) {
@@ -370,10 +371,11 @@ export class StdioMcpTransport implements McpTransport {
 
 		await new Promise<void>((resolve) => {
 			let settled = false;
+			let forceTimer: NodeJS.Timeout | undefined;
 			const finish = () => {
 				if (settled) return;
 				settled = true;
-				clearTimeout(forceTimer);
+				if (forceTimer) clearTimeout(forceTimer);
 				resolve();
 			};
 
@@ -397,7 +399,7 @@ export class StdioMcpTransport implements McpTransport {
 				// ignore kill errors
 			}
 
-			const forceTimer = setTimeout(() => {
+			forceTimer = setTimeout(() => {
 				try {
 					proc.kill("SIGKILL");
 				} catch {
@@ -409,13 +411,16 @@ export class StdioMcpTransport implements McpTransport {
 		});
 	}
 
+	alive(): boolean {
+		return this.child !== undefined && this.child.exitCode === null && !this.child.killed;
+	}
+
 	private ensureProcess(): ChildProcessWithoutNullStreams {
 		if (this.child && this.child.exitCode === null && !this.child.killed) {
 			return this.child;
 		}
 		this.stdoutChunks = [];
 		this.stdoutBufferedBytes = 0;
-		this.stderrTail = "";
 
 		const proc = spawn(this.command, [...this.args], {
 			...(this.cwd ? { cwd: this.cwd } : {}),
@@ -429,12 +434,6 @@ export class StdioMcpTransport implements McpTransport {
 		proc.stdout.on("data", (chunk: Buffer) => {
 			if (this.child !== proc) return;
 			this.handleStdoutChunk(chunk);
-		});
-
-		proc.stderr.on("data", (chunk: Buffer) => {
-			if (this.child !== proc) return;
-			const next = `${this.stderrTail}${chunk.toString("utf8")}`;
-			this.stderrTail = next.length > MAX_LAST_ERROR_CHARS ? next.slice(-MAX_LAST_ERROR_CHARS) : next;
 		});
 
 		proc.stdin.on("error", (err) => {
@@ -454,8 +453,8 @@ export class StdioMcpTransport implements McpTransport {
 				this.child = undefined;
 			}
 			const detail = sig ? `signal ${sig}` : `code ${code ?? "unknown"}`;
-			const stderrHint = this.stderrTail.trim() ? `: ${this.stderrTail.trim()}` : "";
-			this.rejectAllPending(new Error(`MCP stdio process exited (${detail})${stderrHint}`));
+			// Child stderr can contain credentials; keep it out of model-visible errors.
+			this.rejectAllPending(new Error(`MCP stdio process exited (${detail})`));
 		});
 
 		return proc;
@@ -739,7 +738,12 @@ export class McpRegistry {
 	}
 
 	private async ensureInitialized(entry: ManagedMcpServer, signal?: AbortSignal): Promise<void> {
-		if (entry.initialized) return;
+		if (entry.initialized) {
+			// A stdio server may have exited and been respawned since `initialize`; a new
+			// process must complete the handshake before it accepts tool calls.
+			if (entry.transport.alive?.() === false) entry.initialized = false;
+			else return;
+		}
 		await this.rpc(
 			entry,
 			"initialize",

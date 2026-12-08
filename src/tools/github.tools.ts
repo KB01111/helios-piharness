@@ -434,12 +434,24 @@ export function createGitHubToolPack(options: GitHubToolPackOptions): ToolPackDe
 					};
 				}
 
-				const decoded =
-					payload.encoding === "base64" && typeof payload.content === "string"
-						? Buffer.from(payload.content.replace(/\s+/g, ""), "base64").toString("utf8")
-						: typeof payload.content === "string"
-							? payload.content
-							: "";
+				const hasBase64 = payload.encoding === "base64" && typeof payload.content === "string";
+				const decoded = hasBase64
+					? Buffer.from((payload.content ?? "").replace(/\s+/g, ""), "base64").toString("utf8")
+					: typeof payload.content === "string"
+						? payload.content
+						: "";
+				if (!hasBase64 && decoded.length === 0 && payload.type !== "symlink" && payload.type !== "submodule") {
+					return {
+						isError: true,
+						output: [
+							{
+								type: "text",
+								text: `File ${slug}/${payload.path ?? pathCheck.clean} (${payload.size ?? "?"}B) has no inline content (encoding=${payload.encoding ?? "none"}). Files over ~1 MB are not returned by the Contents API; fetch the raw media type instead.`,
+							},
+						],
+						details: { repo: slug, kind: "file-too-large", path: payload.path ?? pathCheck.clean },
+					};
+				}
 
 				const header = `File ${slug}/${payload.path ?? pathCheck.clean} (sha=${(payload.sha ?? "").slice(0, 12)}, size=${payload.size ?? decoded.length}B):`;
 				return {
@@ -904,13 +916,18 @@ export function createGitHubToolPack(options: GitHubToolPackOptions): ToolPackDe
 			const { owner, repo, slug } = resolved.value;
 
 			try {
-				let base = args.base?.trim() ? normalizeBranchName(args.base) : undefined;
-				if (!base) {
-					const repoInfo = await client.requestJson<{ default_branch?: string }>(`/repos/${owner}/${repo}`, {
-						signal: context.abortSignal,
-					});
-					base = repoInfo.default_branch?.trim() || "main";
+				const repoInfo = await client.requestJson<{ default_branch?: string }>(`/repos/${owner}/${repo}`, {
+					signal: context.abortSignal,
+				});
+				const defaultBranch = repoInfo.default_branch?.trim() || "main";
+				if (head.toLowerCase() === defaultBranch.toLowerCase()) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: `Refused: PR head branch cannot be the repository default branch "${defaultBranch}".` }],
+						details: { blocked: true, head, defaultBranch },
+					};
 				}
+				let base = args.base?.trim() ? normalizeBranchName(args.base) : defaultBranch;
 				const baseCheck = validateBranchName(base);
 				if (!baseCheck.ok) {
 					return { isError: true, output: [{ type: "text", text: baseCheck.error }] };

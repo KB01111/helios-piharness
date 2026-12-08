@@ -615,6 +615,16 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 					reason: "Destructive Dokploy resource deletion is blocked by default DevOps safety policy.",
 				},
 				{
+					tool: "mcp_dokploy__*destroy*",
+					tier: "deny",
+					reason: "Destructive Dokploy resource destruction is blocked by default DevOps safety policy.",
+				},
+				{
+					tool: "mcp_dokploy__*prune*",
+					tier: "deny",
+					reason: "Destructive Dokploy pruning is blocked by default DevOps safety policy.",
+				},
+				{
 					tool: "vps_exec",
 					tier: "ask",
 					reason: "Remote VPS command execution requires explicit human approval.",
@@ -648,6 +658,11 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 					tool: "github_open_pr",
 					tier: "ask",
 					reason: "Opening a GitHub pull request requires explicit human approval.",
+				},
+				{
+					tool: "github_comment",
+					tier: "ask",
+					reason: "Publishing a GitHub comment requires explicit human approval.",
 				},
 				{
 					tool: "github_rerun_workflow",

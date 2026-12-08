@@ -28,10 +28,34 @@ services:
       MCP_SERVERS: ${MCP_SERVERS:-}
       TOOL_APPROVAL_REQUIRED: ${TOOL_APPROVAL_REQUIRED:-}
       TOOL_DENIED: ${TOOL_DENIED:-}
-      # Optional hybrid embeddings server (enable `--profile embeddings` below or point to external URL)
+      # Optional hybrid embeddings server (enable `--profile embeddings` below or point to external URL).
+      # With the local profile, set EMBEDDINGS_URL=http://embed-server:18765 and EMBEDDINGS_API_KEY to the
+      # same value as EMBED_API_KEYS.
       EMBEDDINGS_URL: ${EMBEDDINGS_URL:-}
       EMBEDDINGS_API_KEY: ${EMBEDDINGS_API_KEY:-}
       EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL:-}
+      # Personal assistant and DevOps packs
+      PERSONAL_TOOLS_ENABLED: ${PERSONAL_TOOLS_ENABLED:-true}
+      DEVOPS_AUTO_APPROVAL_POLICY: ${DEVOPS_AUTO_APPROVAL_POLICY:-true}
+      DEVOPS_MODEL: ${DEVOPS_MODEL:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_API_URL: ${GITHUB_API_URL:-}
+      GITHUB_DEFAULT_OWNER: ${GITHUB_DEFAULT_OWNER:-}
+      GITHUB_ALLOWED_REPOS: ${GITHUB_ALLOWED_REPOS:-}
+      DOKPLOY_URL: ${DOKPLOY_URL:-}
+      DOKPLOY_API_KEY: ${DOKPLOY_API_KEY:-}
+      DOKPLOY_TIMEOUT_MS: ${DOKPLOY_TIMEOUT_MS:-}
+      VPS_SSH_HOST: ${VPS_SSH_HOST:-}
+      VPS_SSH_USER: ${VPS_SSH_USER:-}
+      VPS_SSH_PORT: ${VPS_SSH_PORT:-}
+      VPS_SSH_KEY_PATH: ${VPS_SSH_KEY_PATH:-}
+      VPS_SSH_KNOWN_HOSTS_PATH: ${VPS_SSH_KNOWN_HOSTS_PATH:-}
+      VPS_SSH_STRICT_HOST_KEY_CHECKING: ${VPS_SSH_STRICT_HOST_KEY_CHECKING:-}
+      VPS_SSH_TIMEOUT_MS: ${VPS_SSH_TIMEOUT_MS:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      WEBHOOK_TENANT_ID: ${WEBHOOK_TENANT_ID:-}
+      WEBHOOK_USER_ID: ${WEBHOOK_USER_ID:-}
+      WEBHOOK_PROFILE: ${WEBHOOK_PROFILE:-}
     healthcheck:
       test:
         [
@@ -61,6 +85,8 @@ services:
       NODE_ENV: production
       EMBED_HOST: 0.0.0.0
       EMBED_PORT: "18765"
+      # A non-loopback bind requires authentication; provide a strong shared secret.
+      EMBED_API_KEYS: ${EMBED_API_KEYS:?set EMBED_API_KEYS when using the embeddings profile}
       HF_HOME: /data/embed-cache
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     ports:

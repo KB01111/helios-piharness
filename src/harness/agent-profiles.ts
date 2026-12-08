@@ -188,7 +188,8 @@ export function resolveProfileMemoryUserId(
 	profile?: Pick<AgentProfileConfig, "memoryNamespace">,
 ): string {
 	const ns = profile?.memoryNamespace?.trim();
-	return ns ? `${userId}:${ns}` : userId;
+	// Encode both parts so a `:` inside a userId or namespace can never alias another namespace.
+	return ns ? `${encodeURIComponent(userId)}:${encodeURIComponent(ns)}` : userId;
 }
 
 /**

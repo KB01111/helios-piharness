@@ -378,6 +378,9 @@ describe("VPS SSH ToolPack", () => {
 		const dangerousCommands = [
 			"rm -rf /",
 			"rm -rf /*",
+			"rm -r -f /",
+			"rm -f -r /etc",
+			"rm --recursive --force /var",
 			"sudo rm -fr /etc",
 			"mkfs.ext4 /dev/sda1",
 			"dd if=/dev/zero of=/dev/sda bs=1M",

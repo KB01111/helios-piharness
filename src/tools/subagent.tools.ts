@@ -252,7 +252,6 @@ function resolveChildExtensions(
 	registryManager: HarnessRegistryManager | undefined,
 	parentMeta: Readonly<ConversationMetaState>,
 	profileConfig: AgentProfileConfig,
-	ownership: "task" | "ownerless",
 ) {
 	if (!registryManager) return undefined;
 	const hasProfileSelection =
@@ -263,12 +262,11 @@ function resolveChildExtensions(
 			profileConfig.allowedMcpServers,
 		);
 	}
-	if (ownership === "ownerless") {
-		const inheritedPacks = parentMeta.enabledToolPacks.length > 0 ? parentMeta.enabledToolPacks : undefined;
-		const inheritedMcp = parentMeta.allowedMcpServers ?? undefined;
-		return registryManager.resolveConversationExtensionSelection(inheritedPacks, inheritedMcp);
-	}
-	return undefined;
+	// Children without a profile-scoped selection inherit the parent's packs/MCP servers;
+	// their metadata already records that scope, so the runtime must match it.
+	const inheritedPacks = parentMeta.enabledToolPacks.length > 0 ? parentMeta.enabledToolPacks : undefined;
+	const inheritedMcp = parentMeta.allowedMcpServers ?? undefined;
+	return registryManager.resolveConversationExtensionSelection(inheritedPacks, inheritedMcp);
 }
 
 async function spawnChildConversation(
@@ -330,7 +328,7 @@ async function spawnChildConversation(
 		createdAt,
 		spec.capabilities,
 	);
-	const resolvedExtensions = resolveChildExtensions(spec.registryManager, parentMeta, spec.profileConfig, "task");
+	const resolvedExtensions = resolveChildExtensions(spec.registryManager, parentMeta, spec.profileConfig);
 	const childToolPacks = spec.profileConfig.allowedToolPacks
 		? [...spec.profileConfig.allowedToolPacks]
 		: [...parentMeta.enabledToolPacks];
@@ -768,10 +766,11 @@ export function createSubagentToolPack(options: SubagentToolPackOptions): ToolPa
 			}
 
 			const children: SpawnedChildRef[] = [];
-			let maxEffectiveTimeout = defaultTimeoutMs;
+			let maxEffectiveTimeout = 0;
 			for (let i = 0; i < resolvedItems.length; i++) {
 				const { item, profileConfig } = resolvedItems[i]!;
 				const childTurns = turnsForProfile(profileConfig, args.maxTurns);
+				// Honor the effective timeout of each child, including requests shorter than the default.
 				maxEffectiveTimeout = Math.max(maxEffectiveTimeout, timeoutForProfile(profileConfig, args.timeoutMs));
 				const ref = await spawnChildConversation(
 					api,
@@ -903,7 +902,6 @@ export function createSubagentToolPack(options: SubagentToolPackOptions): ToolPa
 				options.registryManager,
 				parentMeta,
 				profileConfig,
-				"ownerless",
 			);
 			const childToolPacks = profileConfig.allowedToolPacks
 				? [...profileConfig.allowedToolPacks]

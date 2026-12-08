@@ -109,6 +109,36 @@ export interface SqlitePersonalStoreOptions {
 	readonly now?: () => number;
 }
 
+const DAY_MS = 86_400_000;
+
+/**
+ * Next due time for a recurring reminder after it fires. Returns `undefined` for an
+ * unknown rule so the caller can fall back to acknowledging it.
+ */
+function nextRecurrenceDue(dueAt: number, recurrence: string, nowMs: number): number | undefined {
+	const rule = recurrence.trim().toLowerCase();
+	const advance = (from: number): number => {
+		switch (rule) {
+			case "daily":
+				return from + DAY_MS;
+			case "weekly":
+				return from + 7 * DAY_MS;
+			case "weekdays": {
+				let next = from + DAY_MS;
+				while (new Date(next).getUTCDay() % 6 === 0) next += DAY_MS;
+				return next;
+			}
+			default:
+				return from;
+		}
+	};
+	if (rule !== "daily" && rule !== "weekly" && rule !== "weekdays") return undefined;
+	let next = advance(dueAt);
+	// A long-dormant recurring reminder may be several periods behind; catch up to the future.
+	for (let i = 0; i < 1000 && next <= nowMs; i += 1) next = advance(next);
+	return next;
+}
+
 function normalizeTags(tags?: readonly string[]): string[] {
 	if (!tags || tags.length === 0) return [];
 	const seen = new Set<string>();
@@ -596,6 +626,24 @@ export class SqlitePersonalStore {
 		if (!existing) return undefined;
 
 		const updatedAt = this.now();
+		const nextDue = existing.recurrence ? nextRecurrenceDue(existing.dueAt, existing.recurrence, updatedAt) : undefined;
+		if (nextDue !== undefined) {
+			// Recurring reminders stay pending and roll forward instead of disappearing.
+			this.db
+				.prepare(
+					`UPDATE personal_reminders
+					 SET status = 'pending', due_at = ?, updated_at = ?
+					 WHERE id = ? AND tenant_id = ? AND user_id = ?`,
+				)
+				.run(nextDue, updatedAt, reminderId, tenantId, userId);
+			return {
+				...existing,
+				dueAt: nextDue,
+				status: "pending",
+				updatedAt,
+			};
+		}
+
 		this.db
 			.prepare(
 				`UPDATE personal_reminders
@@ -637,7 +685,9 @@ export class SqlitePersonalStore {
 		const openTasks = openTaskRows.map(mapTaskRow);
 		const overdueTasks = openTasks.filter((t) => t.dueAt !== undefined && t.dueAt <= now);
 
-		const pendingReminders = this.listReminders(tenantId, userId, { status: "pending", limit: 50 });
+		// Fetch a generous window before partitioning so overdue items are never crowded out
+		// by the list cap; `listReminders` clamps the requested limit to 200.
+		const pendingReminders = this.listReminders(tenantId, userId, { status: "pending", limit: 200 });
 		const overdueReminders = pendingReminders.filter((r) => r.dueAt <= now);
 		const upcomingReminders = pendingReminders.filter((r) => r.dueAt > now).slice(0, 20);
 

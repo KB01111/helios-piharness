@@ -36,6 +36,29 @@ export const DEFAULT_PERMISSIONS = [
 	"mcp:write",
 ] as const;
 
+/**
+ * Permissions for an API key that does not declare its own list. New capabilities
+ * (personal data, DevOps, repositories) stay out so existing keys keep only the
+ * reach they had before those packs existed; grant them explicitly per key.
+ */
+export const BASELINE_PERMISSIONS = [
+	"memory:read",
+	"memory:write",
+	"artifacts:read",
+	"skills:read",
+	"files:read",
+	"domain:read",
+	"domain:write",
+	"domain:approve_request",
+	"subagent:spawn",
+	"advisor:consult",
+	"mcp:read",
+	"mcp:write",
+] as const;
+
+/** Read-only diagnostics granted to webhook-driven triage; write scopes stay opt-in. */
+export const READONLY_DEVOPS_PERMISSIONS = ["devops:read", "github:read", "dokploy:read"] as const;
+
 /** Permissions gating process-global operations. `*` and `admin:*` also satisfy them. */
 export const ADMIN_PERMISSIONS = {
 	toolPacks: "admin:tool-packs",

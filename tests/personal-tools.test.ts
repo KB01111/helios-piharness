@@ -339,6 +339,31 @@ describe("SqlitePersonalStore", () => {
 			appDb.close();
 		}
 	});
+
+	it("rolls recurring reminders forward instead of acknowledging them away", () => {
+		const DAY = 86_400_000;
+		const nowMs = Date.UTC(2026, 4, 1, 9, 0, 0); // Friday
+		const appDb = AppDatabase.open({ dbPath: ":memory:" });
+		try {
+			let clock = nowMs;
+			const store = new SqlitePersonalStore(appDb.db, { now: () => clock });
+			const daily = store.setReminder("tenant-a", "alice", { message: "Daily standup", dueAt: nowMs - DAY, recurrence: "daily" });
+			const weekdays = store.setReminder("tenant-a", "alice", { message: "Weekday sync", dueAt: nowMs - DAY, recurrence: "weekdays" });
+
+			const acked = store.acknowledgeReminder("tenant-a", "alice", daily.id);
+			expect(acked?.status).toBe("pending");
+			expect(acked?.dueAt).toBeGreaterThan(nowMs);
+			expect(store.acknowledgeReminder("tenant-a", "alice", weekdays.id)?.dueAt).toBeGreaterThan(nowMs);
+			expect(store.listReminders("tenant-a", "alice", { status: "pending" })).toHaveLength(2);
+
+			// A long-dormant reminder catches up past the current time.
+			clock = nowMs + 10 * DAY;
+			const caughtUp = store.acknowledgeReminder("tenant-a", "alice", daily.id);
+			expect(caughtUp?.dueAt).toBeGreaterThan(clock);
+		} finally {
+			appDb.close();
+		}
+	});
 });
 
 describe("Personal ToolPack + Plan Mode + Isolation", () => {

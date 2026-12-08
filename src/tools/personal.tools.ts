@@ -106,18 +106,24 @@ const ReminderAckParams = obj({
 
 const DailyBriefingParams = obj({});
 
+const MAX_EPOCH_MS = 8.64e15;
+const EPOCH_RANGE_NOTE = "Use epoch milliseconds within the ISO date range.";
+
 function parseTimestamp(value: string | number | null | undefined): { ok: true; value: number | null | undefined } | { ok: false; error: string } {
 	if (value === undefined) return { ok: true, value: undefined };
 	if (value === null) return { ok: true, value: null };
 	if (typeof value === "number") {
 		if (!Number.isFinite(value)) return { ok: false, error: `Invalid numeric timestamp: ${value}` };
+		if (Math.abs(value) > MAX_EPOCH_MS) return { ok: false, error: `Epoch timestamp out of range: ${value}. ${EPOCH_RANGE_NOTE}` };
 		return { ok: true, value: Math.trunc(value) };
 	}
 	const trimmed = value.trim();
 	if (trimmed === "") return { ok: true, value: null };
 	if (/^-?\d+$/.test(trimmed)) {
 		const parsed = Number(trimmed);
-		if (!Number.isSafeInteger(parsed)) return { ok: false, error: `Invalid epoch timestamp: "${value}"` };
+		if (!Number.isSafeInteger(parsed) || Math.abs(parsed) > MAX_EPOCH_MS) {
+			return { ok: false, error: `Invalid epoch timestamp: "${value}". ${EPOCH_RANGE_NOTE}` };
+		}
 		return { ok: true, value: parsed };
 	}
 	const parsed = Date.parse(trimmed);

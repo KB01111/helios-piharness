@@ -305,6 +305,7 @@ export class ConversationService implements HarnessPort {
 				(tx) => tx.scanConversations({ order: "descending" }, 100, after),
 				BACKGROUND_CONTEXT,
 			);
+			const matches: Array<{ id: ConversationId; meta: ConversationMetaState }> = [];
 			for (const conv of page.items) {
 				const meta = await this.harness.snapshot(ConversationMetaDoc, conv.id, BACKGROUND_CONTEXT);
 				if (!meta) continue;
@@ -319,9 +320,18 @@ export class ConversationService implements HarnessPort {
 				if (options?.profile && meta.profile !== options.profile) {
 					continue;
 				}
-				const modeDoc = await this.harness.snapshot(ConversationModeDoc, conv.id, BACKGROUND_CONTEXT);
+				matches.push({ id: conv.id, meta });
+				if (results.length + matches.length >= limit) break;
+			}
+			// Read modes for the matched page concurrently instead of one serial round-trip per row.
+			const modes = await Promise.all(
+				matches.map((match) => this.harness.snapshot(ConversationModeDoc, match.id, BACKGROUND_CONTEXT)),
+			);
+			for (let i = 0; i < matches.length; i += 1) {
+				const meta = matches[i]!.meta;
+				const modeDoc = modes[i];
 				results.push({
-					conversationId: String(conv.id),
+					conversationId: String(matches[i]!.id),
 					tenant: deserializeTenantFromDoc(meta),
 					createdAt: meta.createdAt,
 					...(meta.forkedFrom ? { forkedFrom: { ...meta.forkedFrom } } : {}),
@@ -330,8 +340,8 @@ export class ConversationService implements HarnessPort {
 					...(meta.profile ? { profile: meta.profile } : {}),
 					...(meta.parentConversationId ? { parentConversationId: meta.parentConversationId } : {}),
 				});
-				if (results.length >= limit) break scan;
 			}
+			if (results.length >= limit) break scan;
 			cursor = page.next;
 		} while (cursor !== undefined);
 
@@ -361,11 +371,32 @@ export class ConversationService implements HarnessPort {
 			throw new NotFoundError(`Conversation "${conversationId}" not found`);
 		}
 		// No caller supplied (trusted embedders such as the eval replay runner): inherit the parent's identity.
-		const childTenant = serializeTenantForDoc(overrides?.tenant ?? deserializeTenantFromDoc(parentMeta));
-
-		const selectedExtensions = overrides?.enabledToolPacks
-			? this.registryManager.resolveConversationExtensionSelection(overrides.enabledToolPacks)
+		const baseTenant = overrides?.tenant ?? deserializeTenantFromDoc(parentMeta);
+		const profile = overrides?.profile ? this.profileRegistry?.get(overrides.profile) : undefined;
+		if (overrides?.profile && !profile) {
+			throw new ValidationError(`Unknown agent profile "${overrides.profile}"`);
+		}
+		// Reapply the profile's permission narrowing for the forked principal; never widen.
+		const effectiveTenant =
+			profile?.permissions !== undefined
+				? { ...baseTenant, permissions: narrowSubagentPermissions(baseTenant, profile.name, true, profile) }
+				: baseTenant;
+		const childTenant = serializeTenantForDoc(effectiveTenant);
+		const childMemoryUserId = profile?.memoryNamespace
+			? resolveProfileMemoryUserId(effectiveTenant.userId, profile)
 			: undefined;
+
+		const requestedPacks = overrides?.enabledToolPacks ?? profile?.allowedToolPacks;
+		const allowedMcpServers =
+			overrides?.allowedMcpServers !== undefined
+				? [...overrides.allowedMcpServers]
+				: profile?.allowedMcpServers !== undefined
+					? [...profile.allowedMcpServers]
+					: undefined;
+		const selectedExtensions =
+			profile !== undefined || requestedPacks !== undefined || allowedMcpServers !== undefined
+				? this.registryManager.resolveConversationExtensionSelection(requestedPacks, allowedMcpServers)
+				: undefined;
 
 		const createdAt = this.now();
 		const fork = await parent.fork(
@@ -388,8 +419,17 @@ export class ConversationService implements HarnessPort {
 						entryId: atEntryId,
 					};
 					doc.tenant = childTenant;
-					if (overrides?.enabledToolPacks) {
-						doc.enabledToolPacks = [...overrides.enabledToolPacks];
+					if (requestedPacks !== undefined) {
+						doc.enabledToolPacks = [...requestedPacks];
+					}
+					if (profile !== undefined) {
+						doc.profile = profile.name;
+					}
+					if (allowedMcpServers !== undefined) {
+						doc.allowedMcpServers = allowedMcpServers;
+					}
+					if (childMemoryUserId !== undefined) {
+						doc.memoryUserId = childMemoryUserId;
 					}
 				},
 			},
@@ -412,6 +452,7 @@ export class ConversationService implements HarnessPort {
 				entryId: atEntryId,
 			},
 			enabledToolPacks: childMeta ? [...childMeta.enabledToolPacks] : [],
+			...(childMeta?.profile ? { profile: childMeta.profile } : {}),
 		};
 	}
 
