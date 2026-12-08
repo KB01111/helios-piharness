@@ -318,10 +318,10 @@ export interface HistoricalIntent {
 }
 
 const STRONG_HISTORICAL_RE =
-	/\b(?:previously|formerly|originally|prior\s+to|used\s+to|in\s+the\s+past|before\s+(?:switching|migrating|moving|upgrading|replacing|changing)\s+to|what\s+(?:[\p{L}\p{N}.-]+\s+){1,5}did\s+(?:i|we|you|they|it)\s+(?:use|run|have|prefer|host|store)\s+before|what\s+was\s+(?:my|our|the)\s+(?:old|previous|original|prior|former)\b)/iu;
+	/\b(?:previously|formerly|originally|initially|prior\s+to|used\s+to|use\s+to|in\s+the\s+past|at\s+first|before\s+(?:(?:i|we|they|you|it)\s+)?(?:switching|migrating|moving|upgrading|replacing|changing|adopting|transitioning|switched|migrated|moved|upgraded|replaced|changed|adopted|transitioned|started\s+using)|before\s+the\s+(?:migration|switch|move|change|upgrade|replacement)|(?:what|which|where|who|how)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,6}(?:did|was|were|had)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,5}before\b|(?:what|which|who)\s+(?:was|were)\s+(?:my|our|the|his|her|their)\s+(?:old|previous|original|prior|former|initial|earlier)\b|(?:old|previous|prior|former|original|earlier)\s+(?:version|choice|setup|tool|provider|system|stack|model|config|configuration)\b|(?:what|which)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,4}(?:was\s+replaced\s+by|came\s+before|did\s+[\p{L}\p{N}.'’-]+\s+replace)\b)/iu;
 
 const AFTER_PIVOT_RE =
-	/\b(?:before\s+(?:switching\s+to|migrating\s+to|moving\s+to|upgrading\s+to)?|prior\s+to)\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
+	/\b(?:before\s+(?:(?:i|we|they|you|it)\s+)?(?:(?:switching|migrating|moving|upgrading|changing|transitioning|switched|migrated|moved|upgraded|changed|transitioned)\s+to|(?:adopting|replacing|adopted|replaced|started\s+using))?|prior\s+to|replaced\s+by)\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
 
 export function detectHistoricalIntent(query: string): HistoricalIntent {
 	const bounded = query.length > MAX_TEMPORAL_CHARS ? query.slice(0, MAX_TEMPORAL_CHARS) : query;
