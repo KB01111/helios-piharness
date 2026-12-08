@@ -321,8 +321,9 @@ export class SqliteMemoryService implements MemoryService {
 				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_mem_ins AFTER INSERT ON longterm_memories
 				BEGIN UPDATE _helios_mem_rev SET mem_rev = mem_rev + 1 WHERE id = 1; END;
 				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_mem_upd
-				AFTER UPDATE OF kind, mem_key, content, confidence, pinned, status, superseded_by_id,
-					evidence_count, distinct_conversations, updated_at, valid_from, valid_until, feedback_weight
+				AFTER UPDATE OF id, tenant_id, user_id, kind, mem_key, content, confidence, pinned, status, superseded_by_id,
+					evidence_count, distinct_conversations, created_at, updated_at, valid_from, valid_until,
+					feedback_weight, source_conversation_id
 				ON longterm_memories
 				BEGIN UPDATE _helios_mem_rev SET mem_rev = mem_rev + 1 WHERE id = 1; END;
 				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_mem_acc
@@ -342,6 +343,8 @@ export class SqliteMemoryService implements MemoryService {
 				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_lnk_upd AFTER UPDATE ON memory_entity_links
 				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
 				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_lnk_del AFTER DELETE ON memory_entity_links
+				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_ent_ins AFTER INSERT ON memory_entities
 				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
 				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_ent_upd AFTER UPDATE ON memory_entities
 				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
@@ -716,6 +719,7 @@ export class SqliteMemoryService implements MemoryService {
 		let getCosine: ((id: string) => number | undefined) | undefined;
 		let cosStats: CosineStats | undefined;
 		let vectorAccessStale = false;
+		let scanAccessRev: number | undefined;
 		/** Calibrated, query-salience-gated vector relevance of one memory (0 without a vector lane). */
 		const vectorRelevance = (id: string): number => {
 			if (!getCosine) return 0;
@@ -737,9 +741,11 @@ export class SqliteMemoryService implements MemoryService {
 					options?.kind,
 					poolSize,
 				);
-				getCosine = vecResult.getCosine;
+				// No usable vectors (e.g. nothing embedded yet / dimension mismatch): stay on the lexical thresholds.
+				getCosine = vecResult.stats.count > 0 ? vecResult.getCosine : undefined;
 				cosStats = vecResult.stats;
 				vectorAccessStale = vecResult.accessMetadataStale;
+				scanAccessRev = vecResult.scanAccessRev;
 				for (const hit of vecResult.topHits) {
 					// Only add vector-only candidates above background cosine floor
 					if (hit.cosine > this.cosineCalibration.floor || candidates.has(hit.row.id)) {
@@ -1051,10 +1057,10 @@ export class SqliteMemoryService implements MemoryService {
 			for (const ep of epRows) {
 				const combinedText = `${ep.user_message} | ${ep.assistant_summary}`;
 				const epKey = `episode.${ep.conversation_id}.${ep.run_id}`;
-				// Ensure both user_message and assistant_summary remain indexed even on very long episodes
+				// Index both fields in full up to a bounded budget; only beyond it split the budget per field.
 				const indexableText =
-					combinedText.length > 15_000
-						? `${epKey} ${ep.user_message.slice(0, 7_500)} ${ep.assistant_summary.slice(0, 7_500)}`
+					combinedText.length > 40_000
+						? `${epKey} ${ep.user_message.slice(0, 20_000)} ${ep.assistant_summary.slice(0, 20_000)}`
 						: `${epKey} ${combinedText}`;
 				const lex = calibrateLexicalScore({
 					bm25Magnitude: Math.max(0, -Number(ep.rank)),
@@ -1062,7 +1068,7 @@ export class SqliteMemoryService implements MemoryService {
 					queryTokens: tokens,
 					docKey: epKey,
 					docContent: combinedText,
-					docIndex: buildDocTermIndex(indexableText),
+					docIndex: buildDocTermIndex(indexableText, 40_100),
 				});
 				// Episodes are live recent turns: keep high precision (require strong lexical match)
 				const epMinScore = Math.max(minScore, 0.26);
@@ -1112,7 +1118,9 @@ export class SqliteMemoryService implements MemoryService {
 		const topEntries = ranked.slice(0, limit);
 		// If recordAccess updated access metadata while vectorCache stayed warm, refresh access fields on the <=limit hits.
 		let accessById: Map<string, { access_count: number | null; last_accessed_at: number | null }> | undefined;
-		if (vectorAccessStale && topEntries.length > 0) {
+		// Also catch `recordAccess` writes that landed while the (async) reranker was pending.
+		const accessChangedSinceScan = scanAccessRev !== undefined && this.readRevisions()?.acc !== scanAccessRev;
+		if ((vectorAccessStale || accessChangedSinceScan) && topEntries.length > 0) {
 			const memIds = topEntries.filter((e) => e.source === "memory").map((e) => e.memory.id);
 			if (memIds.length > 0) {
 				const placeholders = memIds.map(() => "?").join(", ");
@@ -1134,11 +1142,14 @@ export class SqliteMemoryService implements MemoryService {
 		return topEntries.map((entry) => {
 			const acc = entry.source === "memory" ? accessById?.get(entry.memory.id) : undefined;
 			const memory = acc
-				? {
-						...entry.memory,
-						...(acc.access_count !== null ? { accessCount: Number(acc.access_count) } : {}),
-						...(acc.last_accessed_at !== null ? { lastAccessedAt: Number(acc.last_accessed_at) } : {}),
-					}
+				? (() => {
+						const { accessCount: _ac, lastAccessedAt: _la, ...rest } = entry.memory;
+						return {
+							...rest,
+							...(acc.access_count !== null ? { accessCount: Number(acc.access_count) } : {}),
+							...(acc.last_accessed_at !== null ? { lastAccessedAt: Number(acc.last_accessed_at) } : {}),
+						} as typeof entry.memory;
+					})()
 				: entry.memory;
 			return {
 				memory,
@@ -1319,6 +1330,8 @@ export class SqliteMemoryService implements MemoryService {
 		readonly getCosine: (id: string) => number | undefined;
 		readonly stats: CosineStats;
 		readonly accessMetadataStale: boolean;
+		/** Access revision observed when the scan finished (to detect `recordAccess` during async reranking). */
+		readonly scanAccessRev: number | undefined;
 	}> {
 		const provider = this.embeddingProvider;
 		if (!provider) {
@@ -1327,6 +1340,7 @@ export class SqliteMemoryService implements MemoryService {
 				getCosine: () => undefined,
 				stats: { count: 0, mean: 0, std: 0 },
 				accessMetadataStale: false,
+				scanAccessRev: undefined,
 			};
 		}
 
@@ -1476,6 +1490,9 @@ export class SqliteMemoryService implements MemoryService {
 				if (hits.length > trimLimit) {
 					hits.sort((a, b) => b.cosine - a.cosine || (a.row.id < b.row.id ? -1 : 1));
 					hits = hits.slice(0, maxKeep);
+					// Keep the overflow cosine lookup bounded to the retained hits.
+					const keep = new Set(hits.map((h) => h.row.id));
+					for (const id of extraCosines.keys()) if (!keep.has(id)) extraCosines.delete(id);
 				}
 				if (page.length < pageSize) break;
 				offset += pageSize;
@@ -1502,7 +1519,7 @@ export class SqliteMemoryService implements MemoryService {
 		const accessMetadataStale = currentAccessRev !== undefined && currentAccessRev !== scope.accessRev;
 
 		hits.sort((a, b) => b.cosine - a.cosine || (a.row.id < b.row.id ? -1 : 1));
-		return { topHits: hits.slice(0, maxKeep), getCosine, stats, accessMetadataStale };
+		return { topHits: hits.slice(0, maxKeep), getCosine, stats, accessMetadataStale, scanAccessRev: currentAccessRev };
 	}
 
 	/**

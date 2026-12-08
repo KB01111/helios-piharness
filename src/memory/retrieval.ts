@@ -119,6 +119,21 @@ export interface DocTermIndex {
 
 const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 
+/** Whole code point ending just before UTF-16 index `idx` (handles supplementary-plane letters). */
+function codePointBefore(text: string, idx: number): string {
+	const low = text.charCodeAt(idx - 1);
+	if (low >= 0xdc00 && low <= 0xdfff && idx >= 2) {
+		const high = text.charCodeAt(idx - 2);
+		if (high >= 0xd800 && high <= 0xdbff) return text.slice(idx - 2, idx);
+	}
+	return text[idx - 1]!;
+}
+
+function codePointAt(text: string, idx: number): string {
+	const cp = text.codePointAt(idx);
+	return cp === undefined ? "" : String.fromCodePoint(cp);
+}
+
 /** Checks whether `needle` occurs in `haystack` on token boundaries (preventing "car battery" matching "racecar battery"). */
 function includesBoundedPhrase(haystack: string, needle: string): boolean {
 	if (!needle) return false;
@@ -128,9 +143,9 @@ function includesBoundedPhrase(haystack: string, needle: string): boolean {
 	while (from <= haystack.length - needle.length) {
 		const idx = haystack.indexOf(needle, from);
 		if (idx < 0) return false;
-		const beforeOk = !checkStart || idx === 0 || !WORD_CHAR_RE.test(haystack[idx - 1]!);
+		const beforeOk = !checkStart || idx === 0 || !WORD_CHAR_RE.test(codePointBefore(haystack, idx));
 		const afterIdx = idx + needle.length;
-		const afterOk = !checkEnd || afterIdx >= haystack.length || !WORD_CHAR_RE.test(haystack[afterIdx]!);
+		const afterOk = !checkEnd || afterIdx >= haystack.length || !WORD_CHAR_RE.test(codePointAt(haystack, afterIdx));
 		if (beforeOk && afterOk) return true;
 		from = idx + 1;
 	}
@@ -141,8 +156,8 @@ function includesBoundedPhrase(haystack: string, needle: string): boolean {
  * Extracts lowercased, camelCase-aware token and stem sets for boundary-accurate lexical scoring
  * (eliminating accidental mid-word substring matches such as "own" inside "known").
  */
-export function buildDocTermIndex(text: string): DocTermIndex {
-	const bounded = text.length > 16_000 ? text.slice(0, 16_000) : text;
+export function buildDocTermIndex(text: string, maxChars = 16_000): DocTermIndex {
+	const bounded = text.length > maxChars ? text.slice(0, maxChars) : text;
 	const rawMatches = bounded.normalize("NFKC").match(/[\p{L}\p{N}]+/gu) ?? [];
 	const tokens = new Set<string>();
 	const stems = new Set<string>();
@@ -548,7 +563,8 @@ export function fuseRetrievalSignals(
 			signals.cosine! > cal.ceiling
 				? 0.1 * Math.min(1, (signals.cosine! - cal.ceiling) / Math.max(0.05, 1 - cal.ceiling))
 				: 0;
-		const weightedVec = Math.max(0, Math.min(0.95, 0.9 * vec * (1 + vwShift))) + ceilingBonus;
+		// Clamp only at 1 (not below) so sub-ceiling cosines are never flattened; `vec` is already scaled once.
+		const weightedVec = Math.max(0, Math.min(1, vec * (1 + vwShift))) + ceilingBonus;
 		relevance = 0.9 * Math.max(weightedLex, weightedVec) + 0.24 * Math.min(weightedLex, weightedVec);
 		if (primary > 0 && relevance === 0) relevance = 0.85 * primary + 0.2 * secondary;
 	} else {

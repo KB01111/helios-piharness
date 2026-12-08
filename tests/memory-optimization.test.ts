@@ -1114,3 +1114,34 @@ describe("Helios optimized memory architecture", () => {
 		});
 	});
 });
+
+describe("PR #15 follow-up review regressions", () => {
+	it("keeps procedural / present-tense phrasing active-only and handles dotted replacements", () => {
+		for (const q of [
+			"What did the script do before exiting?",
+			"What did I run before committing?",
+			"How does the cache work at first glance?",
+		]) {
+			expect(detectHistoricalIntent(q).isHistorical, q).toBe(false);
+		}
+		expect(detectHistoricalIntent("What did we use at first?").isHistorical).toBe(true);
+		expect(detectHistoricalIntent("What did I use before bun?").isHistorical).toBe(true);
+		const dotted = detectHistoricalIntent("What did I use before replacing Node.js with Deno?");
+		expect(dotted.isHistorical).toBe(true);
+		expect(dotted.excludeCurrentHintTokens).toContain("deno");
+	});
+
+	it("isolates the exact-phrase bonus and respects supplementary-plane boundaries", () => {
+		const score = (doc: string) =>
+			calibrateLexicalScore({
+				bm25Magnitude: 0,
+				query: "car battery",
+				queryTokens: tokenizeQuery("car battery"),
+				docKey: "notes.auto",
+				docContent: doc,
+			});
+		const exact = score("Replaced the car battery last winter.");
+		expect(score("Replaced the \u{20000}car battery last winter.")).toBeLessThan(exact);
+		expect(score("Replaced the car (battery) last winter.")).toBeLessThanOrEqual(exact);
+	});
+});
