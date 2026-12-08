@@ -35,13 +35,14 @@ import {
 	type EntityGraphEdge,
 } from "./graph.js";
 import {
+	buildDocTermIndex,
 	buildFtsQuery,
 	calibrateCosine,
-	cosineStats,
+	computeCandidateTokenIdf,
 	DEFAULT_COSINE_CALIBRATION,
-	softCap,
 	vectorSalience,
 	type CosineStats,
+	type DocTermIndex,
 	calibrateLexicalScore,
 	decodeVector,
 	dotProductOffset,
@@ -51,6 +52,7 @@ import {
 	fuseRetrievalSignals,
 	l2Normalize,
 	resolveRankingOptions,
+	stemToken,
 	type RankingOptions,
 	type ResolvedRankingOptions,
 } from "./retrieval.js";
@@ -190,14 +192,31 @@ function isUsableVector(vec: ArrayLike<number> | undefined | null): vec is Array
 	return true;
 }
 
-/** Decodes a stored vector blob; corrupt/truncated/non-finite blobs yield undefined instead of throwing. */
-function tryDecodeVector(blob: Uint8Array): Float32Array | undefined {
-	try {
-		const vec = decodeVector(blob);
-		return isUsableVector(vec) ? vec : undefined;
-	} catch {
-		return undefined;
+/** Validates a stored vector blob (zero-copy when 4-byte aligned) and returns `{ dim, invNorm }` or undefined. */
+function inspectVectorBlob(blob: Uint8Array): { readonly dim: number; readonly invNorm: number; readonly view: Float32Array } | undefined {
+	const byteLen = blob.byteLength;
+	if (byteLen === 0 || (byteLen & 3) !== 0) return undefined;
+	const dim = byteLen >>> 2;
+	const view = (blob.byteOffset & 3) === 0 ? new Float32Array(blob.buffer, blob.byteOffset, dim) : decodeVector(blob);
+	let normSq = 0;
+	for (let i = 0; i < dim; i++) {
+		const x = view[i]!;
+		if (!Number.isFinite(x)) return undefined;
+		normSq += x * x;
 	}
+	if (normSq === 0) return undefined;
+	return { dim, invNorm: 1 / Math.sqrt(normSq), view };
+}
+
+/** Decodes a stored vector blob into a unit L2-normalized Float32Array (or undefined on corrupt/zero blobs). */
+function tryDecodeNormalizedVector(blob: Uint8Array): Float32Array | undefined {
+	const info = inspectVectorBlob(blob);
+	if (!info) return undefined;
+	const out = new Float32Array(info.dim);
+	for (let i = 0; i < info.dim; i++) {
+		out[i] = info.view[i]! * info.invNorm;
+	}
+	return out;
 }
 
 function resolveBatchTarget(targetId: string, batch: ReadonlyArray<LongTermMemory | null>): string {
@@ -207,12 +226,18 @@ function resolveBatchTarget(targetId: string, batch: ReadonlyArray<LongTermMemor
 }
 
 interface CachedVectorScope {
-	readonly stamp: string;
-	readonly dim: number;
-	readonly rows: readonly MemoryRow[];
+	stamp: string;
+	accessRev: number;
+	dim: number;
+	rows: MemoryRow[];
 	/** Packed L2-normalized vectors: `rows.length * dim` floats for contiguous fast dot products. */
-	readonly matrix: Float32Array;
-	readonly stale: ReadonlyArray<{ readonly row: MemoryRow; readonly text: string; readonly hash: string }>;
+	matrix: Float32Array;
+	/** Allocated row capacity of `matrix` (allows O(1) amortized incremental appends). */
+	capacity: number;
+	idToIndex: Map<string, number>;
+	stale: Array<{ readonly row: MemoryRow; readonly text: string; readonly hash: string }>;
+	/** True when SQLite holds more rows in this scope than `maxVectorCandidates` (triggers streamed overflow scan). */
+	hasOverflow: boolean;
 }
 
 interface CachedGraphScope {
@@ -236,6 +261,8 @@ export class SqliteMemoryService implements MemoryService {
 	private readonly stmts = new Map<string, StatementSync>();
 	private readonly vectorCache = new Map<string, CachedVectorScope>();
 	private readonly graphCache = new Map<string, CachedGraphScope>();
+	private readonly backfilledGraphScopes = new Map<string, string>();
+	private hasTargetedRevisions = false;
 
 	constructor(
 		appDb: AppDatabase,
@@ -245,9 +272,9 @@ export class SqliteMemoryService implements MemoryService {
 			readonly embeddingProvider?: EmbeddingProvider;
 			/** Re-ranking weights / decay overrides (see `DEFAULT_RANKING_WEIGHTS` in retrieval.ts). */
 			readonly ranking?: RankingOptions;
-			/** Max in-scope memories scanned for vector similarity per search. Default 10000. */
+			/** Max in-scope memories cached in RAM for vector similarity per search (overflow rows are streamed). Default 10000. */
 			readonly maxVectorCandidates?: number;
-			/** Max stale/missing vectors embedded lazily per search. Default 64. */
+			/** Max stale/missing vectors embedded lazily per search (0 disables read-path writes). Default 64. */
 			readonly maxBackfillPerSearch?: number;
 			/** Optional cross-encoder reranker applied to the top fused candidates (answers vs merely similar). */
 			readonly reranker?: Reranker;
@@ -270,7 +297,64 @@ export class SqliteMemoryService implements MemoryService {
 				: DEFAULT_COSINE_CALIBRATION;
 		this.ranking = resolveRankingOptions(options?.ranking);
 		this.maxVectorCandidates = Math.max(1, options?.maxVectorCandidates ?? 10_000);
-		this.maxBackfillPerSearch = Math.max(1, options?.maxBackfillPerSearch ?? 64);
+		this.maxBackfillPerSearch = Math.max(0, options?.maxBackfillPerSearch ?? 64);
+		this.initRevisionTrackers();
+	}
+
+	/**
+	 * Installs connection-local SQLite TEMP triggers tracking mutations to memory, embedding, and graph tables.
+	 * Combined with `PRAGMA data_version` (which catches cross-connection writes), this keeps caches 100% coherent
+	 * across sibling instances and raw SQL while preventing writes to unrelated tables (`tool_invocations`,
+	 * `midterm_episodes`, `run_telemetry`, `artifacts`, `recordAccess`) from invalidating memory caches.
+	 */
+	private initRevisionTrackers(): void {
+		try {
+			this.appDb.db.exec(`
+				CREATE TEMP TABLE IF NOT EXISTS _helios_mem_rev (
+					id INTEGER PRIMARY KEY CHECK (id = 1),
+					mem_rev INTEGER NOT NULL DEFAULT 0,
+					emb_rev INTEGER NOT NULL DEFAULT 0,
+					graph_rev INTEGER NOT NULL DEFAULT 0,
+					acc_rev INTEGER NOT NULL DEFAULT 0
+				);
+				INSERT OR IGNORE INTO _helios_mem_rev (id, mem_rev, emb_rev, graph_rev, acc_rev) VALUES (1, 0, 0, 0, 0);
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_mem_ins AFTER INSERT ON longterm_memories
+				BEGIN UPDATE _helios_mem_rev SET mem_rev = mem_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_mem_upd
+				AFTER UPDATE OF id, tenant_id, user_id, kind, mem_key, content, confidence, pinned, status, superseded_by_id,
+					evidence_count, distinct_conversations, created_at, updated_at, valid_from, valid_until,
+					feedback_weight, source_conversation_id
+				ON longterm_memories
+				BEGIN UPDATE _helios_mem_rev SET mem_rev = mem_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_mem_acc
+				AFTER UPDATE OF access_count, last_accessed_at
+				ON longterm_memories
+				BEGIN UPDATE _helios_mem_rev SET acc_rev = acc_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_mem_del AFTER DELETE ON longterm_memories
+				BEGIN UPDATE _helios_mem_rev SET mem_rev = mem_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_emb_ins AFTER INSERT ON memory_embeddings
+				BEGIN UPDATE _helios_mem_rev SET emb_rev = emb_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_emb_upd AFTER UPDATE ON memory_embeddings
+				BEGIN UPDATE _helios_mem_rev SET emb_rev = emb_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_emb_del AFTER DELETE ON memory_embeddings
+				BEGIN UPDATE _helios_mem_rev SET emb_rev = emb_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_lnk_ins AFTER INSERT ON memory_entity_links
+				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_lnk_upd AFTER UPDATE ON memory_entity_links
+				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_lnk_del AFTER DELETE ON memory_entity_links
+				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_ent_ins AFTER INSERT ON memory_entities
+				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_ent_upd AFTER UPDATE ON memory_entities
+				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
+				CREATE TEMP TRIGGER IF NOT EXISTS _helios_tr_ent_del AFTER DELETE ON memory_entities
+				BEGIN UPDATE _helios_mem_rev SET graph_rev = graph_rev + 1 WHERE id = 1; END;
+			`);
+			this.hasTargetedRevisions = true;
+		} catch {
+			this.hasTargetedRevisions = false;
+		}
 	}
 
 	private calibrate(cosine: number): number {
@@ -286,14 +370,44 @@ export class SqliteMemoryService implements MemoryService {
 		return cached;
 	}
 
-	/**
-	 * Monotonic DB change stamp combining same-connection `total_changes()` and cross-connection
-	 * `PRAGMA data_version` so in-memory caches stay 100% coherent across sibling instances & raw SQL.
-	 */
+	private readRevisions(): { dv: number; mem: number; emb: number; graph: number; acc: number } | undefined {
+		if (!this.hasTargetedRevisions) return undefined;
+		try {
+			const dv = (this.stmt("PRAGMA data_version").get() as { data_version: number }).data_version;
+			const rev = this.stmt("SELECT mem_rev, emb_rev, graph_rev, acc_rev FROM temp._helios_mem_rev WHERE id = 1").get() as
+				| { mem_rev: number; emb_rev: number; graph_rev: number; acc_rev: number }
+				| undefined;
+			if (!rev) return undefined;
+			return {
+				dv,
+				mem: Number(rev.mem_rev),
+				emb: Number(rev.emb_rev),
+				graph: Number(rev.graph_rev),
+				acc: Number(rev.acc_rev),
+			};
+		} catch {
+			this.hasTargetedRevisions = false;
+			return undefined;
+		}
+	}
+
+	/** Fallback global DB change stamp when TEMP triggers are unavailable. */
 	private dbStamp(): string {
 		const tc = (this.stmt("SELECT total_changes() AS tc").get() as { tc: number }).tc;
 		const dv = (this.stmt("PRAGMA data_version").get() as { data_version: number }).data_version;
 		return `${dv}:${tc}`;
+	}
+
+	/** Coherent stamp for vector caches: ignores writes to telemetry, episodes, artifacts, and access counts. */
+	private vectorStamp(): string {
+		const rev = this.readRevisions();
+		return rev ? `${rev.dv}:${rev.mem}:${rev.emb}` : this.dbStamp();
+	}
+
+	/** Coherent stamp for graph caches: ignores writes to telemetry, episodes, artifacts, embeddings, and access counts. */
+	private graphStamp(): string {
+		const rev = this.readRevisions();
+		return rev ? `${rev.dv}:${rev.mem}:${rev.graph}` : this.dbStamp();
 	}
 
 	async recordEpisode(
@@ -489,6 +603,8 @@ export class SqliteMemoryService implements MemoryService {
 			temporalConflict: boolean;
 			snippet: string | undefined;
 			historicalLineageBoost: number;
+			docIndex?: DocTermIndex;
+			bridgeSeedId?: string;
 		};
 		const candidates = new Map<string, Candidate>();
 		const upsertCandidate = (row: MemoryRow): Candidate => {
@@ -508,7 +624,8 @@ export class SqliteMemoryService implements MemoryService {
 			return c;
 		};
 
-		// ── Lane 1: Calibrated Lexical Search (FTS5 BM25 + query coverage; LIKE fallback) ──
+		// ── Lane 1: Calibrated Lexical Search (FTS5 BM25 + IDF-weighted query coverage; LIKE fallback) ──
+		let tokenWeights: ReadonlyMap<string, number> | undefined;
 		if (fts) {
 			const params: (string | number)[] = [fts, tenantId, userId];
 			if (options?.kind) params.push(options.kind);
@@ -526,16 +643,23 @@ export class SqliteMemoryService implements MemoryService {
 				 LIMIT ?`;
 
 			const rows = this.stmt(sql).all(...params) as Array<MemoryRow & { rank: number; snippet: string }>;
-			for (const row of rows) {
+			const docIndices = rows.map((row) => buildDocTermIndex(`${row.mem_key} ${row.content}`));
+			tokenWeights = computeCandidateTokenIdf(tokens, docIndices);
+			for (let i = 0; i < rows.length; i++) {
+				const row = rows[i]!;
+				const docIndex = docIndices[i]!;
 				const lexical = calibrateLexicalScore({
 					bm25Magnitude: Math.max(0, -Number(row.rank)),
 					query,
 					queryTokens: tokens,
 					docKey: row.mem_key,
 					docContent: row.content,
+					docIndex,
+					...(tokenWeights ? { tokenWeights } : {}),
 				});
 				const c = upsertCandidate(row);
 				c.lexical = Math.max(c.lexical, lexical);
+				c.docIndex = docIndex;
 				if (!c.snippet && row.snippet) c.snippet = row.snippet;
 			}
 		}
@@ -570,26 +694,36 @@ export class SqliteMemoryService implements MemoryService {
 				.all(...fallbackParams) as MemoryRow[];
 
 			for (const row of fallbackRows) {
+				const docIndex = buildDocTermIndex(`${row.mem_key} ${row.content}`);
 				const lexical = calibrateLexicalScore({
 					bm25Magnitude: 0,
 					query,
 					queryTokens: tokens,
 					docKey: row.mem_key,
 					docContent: row.content,
+					docIndex,
 				});
 				const c = upsertCandidate(row);
 				c.lexical = Math.max(c.lexical, lexical);
+				c.docIndex = docIndex;
 			}
 		}
 
-		// ── Lane 2: Cached Packed-Float32 Vector Similarity Search (scans 100% up to maxVectorCandidates) ──
-		let cosines: Map<string, number> | undefined;
+		// ── Lane 2: Cached Packed-Float32 Vector Similarity Search (with streamed overflow paging beyond cache cap) ──
+		let getCosine: ((id: string) => number | undefined) | undefined;
 		let cosStats: CosineStats | undefined;
+		let vectorAccessStale = false;
+		let scanAccessRev: number | undefined;
 		/** Calibrated, query-salience-gated vector relevance of one memory (0 without a vector lane). */
 		const vectorRelevance = (id: string): number => {
-			if (!cosines) return 0;
-			const cos = cosines.get(id) ?? 0;
-			return this.calibrate(cos) * vectorSalience(cos, cosStats, this.cosineCalibration.ceiling);
+			if (!getCosine) return 0;
+			const cos = getCosine(id) ?? 0;
+			const cal = this.calibrate(cos);
+			const excess =
+				cos > this.cosineCalibration.ceiling
+					? 0.1 * Math.min(1, (cos - this.cosineCalibration.ceiling) / Math.max(0.05, 1 - this.cosineCalibration.ceiling))
+					: 0;
+			return (0.9 * cal + excess) * vectorSalience(cos, cosStats, this.cosineCalibration.ceiling);
 		};
 		if (this.embeddingProvider && query.trim().length > 0) {
 			try {
@@ -601,8 +735,11 @@ export class SqliteMemoryService implements MemoryService {
 					options?.kind,
 					poolSize,
 				);
-				cosines = vecResult.allCosines;
-				cosStats = cosineStats(cosines.values());
+				// No usable vectors (e.g. nothing embedded yet / dimension mismatch): stay on the lexical thresholds.
+				getCosine = vecResult.stats.count > 0 ? vecResult.getCosine : undefined;
+				cosStats = vecResult.stats;
+				vectorAccessStale = vecResult.accessMetadataStale;
+				scanAccessRev = vecResult.scanAccessRev;
 				for (const hit of vecResult.topHits) {
 					// Only add vector-only candidates above background cosine floor
 					if (hit.cosine > this.cosineCalibration.floor || candidates.has(hit.row.id)) {
@@ -610,11 +747,11 @@ export class SqliteMemoryService implements MemoryService {
 					}
 				}
 			} catch {
-				cosines = undefined; // degrade gracefully to lexical + graph + temporal
+				getCosine = undefined; // degrade gracefully to lexical + graph + temporal
 			}
 		}
 
-		// ── Lane 3: Temporal Window Anchors (interval overlap + tightness scoring) ──
+		// ── Lane 3: Temporal Window Anchors (interval overlap + batched tightness scoring) ──
 		if (queryTemporalAnchors.length > 0) {
 			this.ensureGraphAndTemporalBackfilled(tenantId, userId);
 			let minStart = Number.POSITIVE_INFINITY;
@@ -645,38 +782,60 @@ export class SqliteMemoryService implements MemoryService {
 				upsertCandidate(row);
 			}
 
-			// Compute exact temporal tightness alignment for every candidate
-			const anchorStmt = this.stmt(
-				`SELECT start_ms, end_ms, precision, label
-				 FROM memory_temporal_anchors
-				 WHERE memory_id = ? AND tenant_id = ? AND user_id = ?`,
-			);
-			for (const cand of candidates.values()) {
-				const aRows = anchorStmt.all(cand.row.id, tenantId, userId) as Array<{
+			// Batch-fetch temporal anchors for all candidates (eliminates N+1 queries)
+			const candidateIds = Array.from(candidates.keys());
+			const anchorsByMemId = new Map<string, TemporalAnchor[]>();
+			const chunkSize = 200;
+			for (let offset = 0; offset < candidateIds.length; offset += chunkSize) {
+				const chunk = candidateIds.slice(offset, offset + chunkSize);
+				const placeholders = chunk.map(() => "?").join(", ");
+				const aRows = this.appDb.db
+					.prepare(
+						`SELECT memory_id, start_ms, end_ms, precision, label
+						 FROM memory_temporal_anchors
+						 WHERE tenant_id = ? AND user_id = ? AND memory_id IN (${placeholders})`,
+					)
+					.all(tenantId, userId, ...chunk) as Array<{
+					memory_id: string;
 					start_ms: number;
 					end_ms: number;
 					precision: string;
 					label: string;
 				}>;
-				if (aRows.length === 0) continue;
-				const memAnchors: TemporalAnchor[] = aRows.map((a) => ({
-					startMs: Number(a.start_ms),
-					endMs: Number(a.end_ms),
-					precision: a.precision as TemporalPrecision,
-					label: a.label,
-				}));
+				for (const a of aRows) {
+					let list = anchorsByMemId.get(a.memory_id);
+					if (!list) {
+						list = [];
+						anchorsByMemId.set(a.memory_id, list);
+					}
+					list.push({
+						startMs: Number(a.start_ms),
+						endMs: Number(a.end_ms),
+						precision: a.precision as TemporalPrecision,
+						label: a.label,
+					});
+				}
+			}
+
+			for (const [memId, memAnchors] of anchorsByMemId.entries()) {
+				const cand = candidates.get(memId);
+				if (!cand) continue;
 				const align = scoreTemporalAlignment(queryTemporalAnchors, memAnchors);
 				cand.temporal = align.score;
 				cand.temporalConflict = align.conflict;
 			}
 		}
 
-		// ── Lane 4: Entity-Graph Multi-Hop Personalized PageRank (PPR) ──
+		// ── Lane 4: Entity-Graph Multi-Hop Personalized PageRank (PPR, self-echo free) ──
 		if (useGraph && query.trim().length > 0) {
 			const graphScope = this.getCachedGraphScope(tenantId, userId, includeSuperseded, options?.kind);
 			if (graphScope.graph.knownCanonicals.size > 0) {
-				const queryEntities = extractQueryEntities(query, graphScope.graph.knownCanonicals);
-				const hasVector = cosines !== undefined;
+				const queryEntities = extractQueryEntities(
+					query,
+					graphScope.graph.knownCanonicals,
+					graphScope.graph.canonicalMaxWeight,
+				);
+				const hasVector = getCosine !== undefined;
 				const seedFloor = hasVector ? 0.34 : 0.26;
 
 				// Rank current candidates by base relevance to pick high-confidence seeds for 2-hop bridging
@@ -710,14 +869,43 @@ export class SqliteMemoryService implements MemoryService {
 					);
 					for (const [memId, rawPpr] of ppr.scores.entries()) {
 						const pprScore = rawPpr * graphConfidence;
+						const bridge = ppr.bestBridgeByMemory.get(memId);
 						const existing = candidates.get(memId);
 						if (existing) {
 							existing.graph = pprScore;
+							if (bridge) existing.bridgeSeedId = bridge.seedMemoryId;
 						} else if (pprScore >= 0.16) {
 							const row = rowByIdStmt.get(memId, tenantId, userId) as MemoryRow | undefined;
 							if (row) {
 								const c = upsertCandidate(row);
 								c.graph = pprScore;
+								if (bridge) c.bridgeSeedId = bridge.seedMemoryId;
+							}
+						}
+					}
+
+					// Query-residual complementarity: when a 2-hop bridged candidate covers query terms that its
+					// hop-1 bridge memory missed, it is filling in the answer half of a multi-hop chain.
+					if (tokens.length >= 2) {
+						const tokenHasMatch = (idx: DocTermIndex, tok: string): boolean =>
+							idx.tokens.has(tok) || idx.stems.has(stemToken(tok));
+						for (const cand of candidates.values()) {
+							if (!cand.bridgeSeedId || cand.graph <= 0) continue;
+							const seedCand = candidates.get(cand.bridgeSeedId);
+							if (!seedCand || seedCand.row.id === cand.row.id) continue;
+							const seedIdx = seedCand.docIndex ?? (seedCand.docIndex = buildDocTermIndex(`${seedCand.row.mem_key} ${seedCand.row.content}`));
+							const candIdx = cand.docIndex ?? (cand.docIndex = buildDocTermIndex(`${cand.row.mem_key} ${cand.row.content}`));
+							let uncoveredTotal = 0;
+							let uncoveredHit = 0;
+							for (const tok of tokens) {
+								if (tokenHasMatch(seedIdx, tok)) continue;
+								const w = (tokenWeights?.get(tok) ?? 1) * Math.min(2.2, Math.max(0.65, tok.length / 4));
+								uncoveredTotal += w;
+								if (tokenHasMatch(candIdx, tok)) uncoveredHit += w;
+							}
+							if (uncoveredTotal > 0 && uncoveredHit > 0) {
+								const residualRatio = uncoveredHit / uncoveredTotal;
+								cand.graph = Math.min(1, cand.graph + 0.30 * residualRatio * (1 - cand.graph));
 							}
 						}
 					}
@@ -759,7 +947,7 @@ export class SqliteMemoryService implements MemoryService {
 		}
 
 		// ── Final Multi-Lane Fusion + Abstention Filtering ──
-		const hasVector = cosines !== undefined;
+		const hasVector = getCosine !== undefined;
 		const minScore =
 			options?.minScore !== undefined
 				? options.minScore
@@ -775,11 +963,12 @@ export class SqliteMemoryService implements MemoryService {
 			snippet: string | undefined;
 			source: "memory" | "episode";
 			matchSignals: NonNullable<MemorySearchResult["matchSignals"]>;
+			bridgeContent?: string;
 		}> = [];
 
 		for (const cand of candidates.values()) {
 			const memory = rowToMemory(cand.row);
-			const rawCosine = cosines?.get(memory.id);
+			const rawCosine = getCosine?.(memory.id);
 			const effectiveLexical = Math.max(cand.lexical, cand.historicalLineageBoost);
 
 			let historicalMultiplier = 1;
@@ -814,6 +1003,20 @@ export class SqliteMemoryService implements MemoryService {
 			);
 
 			if (score >= minScore) {
+				const bridgeSeed = cand.bridgeSeedId ? candidates.get(cand.bridgeSeedId) : undefined;
+				let bridgeContent: string | undefined;
+				if (bridgeSeed && bridgeSeed.row.id !== cand.row.id && cand.graph >= 0.25) {
+					const candBaseRel = Math.max(effectiveLexical, vectorRelevance(memory.id));
+					const seedBaseRel = Math.max(
+						Math.max(bridgeSeed.lexical, bridgeSeed.historicalLineageBoost),
+						vectorRelevance(bridgeSeed.row.id),
+					);
+					// Only supply 1-hop bridge context to the cross-encoder when this candidate actually relied on
+					// the graph bridge (weaker direct match than its bridge seed), never leaking a #1 answer into #2.
+					if (candBaseRel < seedBaseRel - 0.08) {
+						bridgeContent = bridgeSeed.row.content;
+					}
+				}
 				scored.push({
 					memory,
 					score,
@@ -825,6 +1028,7 @@ export class SqliteMemoryService implements MemoryService {
 						...(cand.graph > 0 ? { graph: cand.graph } : {}),
 						...(cand.temporal > 0 ? { temporal: cand.temporal } : {}),
 					},
+					...(bridgeContent ? { bridgeContent } : {}),
 				});
 			}
 		}
@@ -847,12 +1051,18 @@ export class SqliteMemoryService implements MemoryService {
 			for (const ep of epRows) {
 				const combinedText = `${ep.user_message} | ${ep.assistant_summary}`;
 				const epKey = `episode.${ep.conversation_id}.${ep.run_id}`;
+				// Index both fields in full up to a bounded budget; only beyond it split the budget per field.
+				const indexableText =
+					combinedText.length > 40_000
+						? `${epKey} ${ep.user_message.slice(0, 20_000)} ${ep.assistant_summary.slice(0, 20_000)}`
+						: `${epKey} ${combinedText}`;
 				const lex = calibrateLexicalScore({
 					bm25Magnitude: Math.max(0, -Number(ep.rank)),
 					query,
 					queryTokens: tokens,
 					docKey: epKey,
 					docContent: combinedText,
+					docIndex: buildDocTermIndex(indexableText, 40_100),
 				});
 				// Episodes are live recent turns: keep high precision (require strong lexical match)
 				const epMinScore = Math.max(minScore, 0.26);
@@ -899,14 +1109,51 @@ export class SqliteMemoryService implements MemoryService {
 			ranked = await this.applyRerank(query, scored, Math.max(limit, this.rerankCandidates));
 		}
 
-		return ranked.slice(0, limit).map((entry) => ({
-			memory: entry.memory,
-			rank: -entry.score,
-			score: entry.score,
-			snippet: entry.snippet || entry.memory.content.slice(0, 160),
-			source: entry.source,
-			matchSignals: entry.matchSignals,
-		}));
+		const topEntries = ranked.slice(0, limit);
+		// If recordAccess updated access metadata while vectorCache stayed warm, refresh access fields on the <=limit hits.
+		let accessById: Map<string, { access_count: number | null; last_accessed_at: number | null }> | undefined;
+		// Also catch `recordAccess` writes that landed while the (async) reranker was pending.
+		const accessChangedSinceScan = scanAccessRev !== undefined && this.readRevisions()?.acc !== scanAccessRev;
+		if ((vectorAccessStale || accessChangedSinceScan) && topEntries.length > 0) {
+			const memIds = topEntries.filter((e) => e.source === "memory").map((e) => e.memory.id);
+			if (memIds.length > 0) {
+				const placeholders = memIds.map(() => "?").join(", ");
+				const freshAccess = this.appDb.db
+					.prepare(
+						`SELECT id, access_count, last_accessed_at
+						 FROM longterm_memories
+						 WHERE tenant_id = ? AND user_id = ? AND id IN (${placeholders})`,
+					)
+					.all(tenantId, userId, ...memIds) as Array<{
+					id: string;
+					access_count: number | null;
+					last_accessed_at: number | null;
+				}>;
+				accessById = new Map(freshAccess.map((r) => [r.id, r]));
+			}
+		}
+
+		return topEntries.map((entry) => {
+			const acc = entry.source === "memory" ? accessById?.get(entry.memory.id) : undefined;
+			const memory = acc
+				? (() => {
+						const { accessCount: _ac, lastAccessedAt: _la, ...rest } = entry.memory;
+						return {
+							...rest,
+							...(acc.access_count !== null ? { accessCount: Number(acc.access_count) } : {}),
+							...(acc.last_accessed_at !== null ? { lastAccessedAt: Number(acc.last_accessed_at) } : {}),
+						} as typeof entry.memory;
+					})()
+				: entry.memory;
+			return {
+				memory,
+				rank: -entry.score,
+				score: entry.score,
+				snippet: entry.snippet || memory.content.slice(0, 160),
+				source: entry.source,
+				matchSignals: entry.matchSignals,
+			};
+		});
 	}
 
 	/**
@@ -920,7 +1167,14 @@ export class SqliteMemoryService implements MemoryService {
 	 * stay exactly as the fused ranking had them; only the ORDER among plausible candidates improves.
 	 * On reranker failure the fused order is returned unchanged.
 	 */
-	private async applyRerank<T extends { memory: LongTermMemory; score: number; matchSignals: NonNullable<MemorySearchResult["matchSignals"]> }>(
+	private async applyRerank<
+		T extends {
+			memory: LongTermMemory;
+			score: number;
+			matchSignals: NonNullable<MemorySearchResult["matchSignals"]>;
+			bridgeContent?: string;
+		},
+	>(
 		query: string,
 		scored: T[],
 		k: number,
@@ -932,7 +1186,13 @@ export class SqliteMemoryService implements MemoryService {
 		try {
 			probs = await reranker.rerank(
 				query,
-				head.map((e) => `${e.memory.key}: ${e.memory.content}`.slice(0, 2_000)),
+				head.map((e) => {
+					const base = `${e.memory.key}: ${e.memory.content}`;
+					// Include the 1-hop bridge fact when reranking a 2-hop graph-bridged candidate so the cross-encoder
+					// can verify the full reasoning chain (e.g. "Kestrel API -> Horizon Cluster" + "Horizon Cluster -> Aurora").
+					const doc = e.bridgeContent ? `[context: ${e.bridgeContent.slice(0, 300)}] ${base}` : base;
+					return doc.slice(0, 2_000);
+				}),
 			);
 			if (probs.length !== head.length || probs.some((p) => !Number.isFinite(p))) return scored;
 		} catch {
@@ -940,12 +1200,19 @@ export class SqliteMemoryService implements MemoryService {
 		}
 		const threshold = reranker.answerThreshold;
 		const floor = threshold !== undefined && threshold > 0 && threshold < 1 ? threshold : 0.1;
-		const ceiling = floor < 0.5 ? 0.5 : 1;
+		const smoothstep = (x: number): number => {
+			const c = Math.max(0, Math.min(1, x));
+			return c * c * (3 - 2 * c);
+		};
 		const boosted = head.map((e, i) => {
 			const p = Math.max(0, Math.min(1, probs[i]!));
-			const t = Math.max(0, Math.min(1, (p - floor) / (ceiling - floor)));
-			const r = t * t * (3 - 2 * t);
-			const score = Math.max(e.score, softCap(e.score + this.rerankWeight * r * (1 - e.score)));
+			// Two-stage monotonic curve preserves ordering between moderate (0.5) and near-certain (0.98) answers
+			// while staying strictly 0 at or below `floor` (positive evidence only).
+			const r =
+				floor < 0.5
+					? 0.72 * smoothstep((p - floor) / (0.5 - floor)) + 0.28 * smoothstep((p - 0.5) / 0.5)
+					: smoothstep((p - floor) / (1 - floor));
+			const score = Math.min(1, Math.max(e.score, e.score + this.rerankWeight * r * (1 - e.score)));
 			return { ...e, score, matchSignals: { ...e.matchSignals, rerank: p } };
 		});
 		return [...boosted, ...scored.slice(headSize)].sort(
@@ -959,7 +1226,8 @@ export class SqliteMemoryService implements MemoryService {
 
 	/**
 	 * Loads or returns the version-coherent packed L2-normalized Float32 vector matrix for `(tenantId, userId, model)`.
-	 * Zero SQLite reads, zero SHA-1 hashing, and zero Float32 allocations on cache hits!
+	 * Uses targeted TEMP-trigger revision stamps so telemetry/episode/access writes never bust the cache,
+	 * zero-copy aligned Float32 decoding directly into the packed matrix, and overflow detection for >maxVectorCandidates.
 	 */
 	private getCachedVectorScope(
 		tenantId: string,
@@ -969,16 +1237,18 @@ export class SqliteMemoryService implements MemoryService {
 		kind: MemoryKind | undefined,
 	): CachedVectorScope {
 		const cacheKey = `${tenantId}\0${userId}\0${model}\0${includeSuperseded ? "1" : "0"}\0${kind ?? ""}`;
-		const stamp = this.dbStamp();
+		const stamp = this.vectorStamp();
 		const cached = this.vectorCache.get(cacheKey);
 		if (cached && cached.stamp === stamp) {
 			return cached;
 		}
+		const accessRev = this.readRevisions()?.acc ?? 0;
 
 		const statusClause = includeSuperseded ? "m.status IN ('active', 'superseded')" : "m.status = 'active'";
 		const params: (string | number)[] = [model, tenantId, userId];
 		if (kind) params.push(kind);
-		params.push(this.maxVectorCandidates);
+		// Fetch one extra row to detect whether this scope exceeds maxVectorCandidates without a COUNT(*) query.
+		params.push(this.maxVectorCandidates + 1);
 
 		const sql = `SELECT m.*, e.vector AS e_vector, e.content_hash AS e_hash
 			 FROM longterm_memories m
@@ -988,37 +1258,50 @@ export class SqliteMemoryService implements MemoryService {
 			 ORDER BY m.pinned DESC, m.updated_at DESC, m.id ASC
 			 LIMIT ?`;
 
-		const rows = this.stmt(sql).all(...params) as Array<
+		const fetched = this.stmt(sql).all(...params) as Array<
 			MemoryRow & { e_vector: Uint8Array | null; e_hash: string | null }
 		>;
+		const hasOverflow = fetched.length > this.maxVectorCandidates;
+		const rows = hasOverflow ? fetched.slice(0, this.maxVectorCandidates) : fetched;
 
-		const validRows: MemoryRow[] = [];
-		const validVecs: Float32Array[] = [];
-		const stale: Array<{ row: MemoryRow; text: string; hash: string }> = [];
+		// Validate vectors (finite + non-zero) BEFORE selecting the packed dimension so a corrupt/zero vector
+		// can never poison `dim` and evict valid vectors.
 		let dim = 0;
+		const validEntries: Array<{ row: MemoryRow; view: Float32Array; invNorm: number }> = [];
+		const stale: Array<{ row: MemoryRow; text: string; hash: string }> = [];
 
 		for (const row of rows) {
-			const text = embeddingText(row.mem_key, row.content);
+			const { e_vector: blob, e_hash: eHash, ...cleanRow } = row;
+			const text = embeddingText(cleanRow.mem_key, cleanRow.content);
 			const hash = hashText(text);
-			const decoded = row.e_vector && row.e_hash === hash ? tryDecodeVector(row.e_vector) : undefined;
-			const normalized = decoded ? l2Normalize(decoded) : null;
-			if (normalized) {
-				if (dim === 0) dim = normalized.length;
-				if (normalized.length === dim) {
-					validRows.push(row);
-					validVecs.push(normalized);
+			const info = blob && eHash === hash ? inspectVectorBlob(blob) : undefined;
+			if (info) {
+				if (dim === 0) dim = info.dim;
+				if (info.dim === dim) {
+					validEntries.push({ row: cleanRow, view: info.view, invNorm: info.invNorm });
 					continue;
 				}
 			}
-			stale.push({ row, text, hash });
+			stale.push({ row: cleanRow, text, hash });
 		}
 
-		const matrix = new Float32Array(validRows.length * dim);
-		for (let i = 0; i < validVecs.length; i++) {
-			matrix.set(validVecs[i]!, i * dim);
+		const validRows: MemoryRow[] = [];
+		const idToIndex = new Map<string, number>();
+		const capacity = Math.max(validEntries.length, 16);
+		const matrix = dim > 0 ? new Float32Array(capacity * dim) : new Float32Array(0);
+
+		for (const entry of validEntries) {
+			const idx = validRows.length;
+			const offset = idx * dim;
+			const { view, invNorm } = entry;
+			for (let i = 0; i < dim; i++) {
+				matrix[offset + i] = view[i]! * invNorm;
+			}
+			validRows.push(entry.row);
+			idToIndex.set(entry.row.id, idx);
 		}
 
-		const scope: CachedVectorScope = { stamp, dim, rows: validRows, matrix, stale };
+		const scope: CachedVectorScope = { stamp, accessRev, dim, rows: validRows, matrix, capacity, idToIndex, stale, hasOverflow };
 		if (this.vectorCache.size > 32) this.vectorCache.clear();
 		this.vectorCache.set(cacheKey, scope);
 		return scope;
@@ -1026,7 +1309,10 @@ export class SqliteMemoryService implements MemoryService {
 
 	/**
 	 * Embeds (lazily, bounded per call) and scores in-scope memories against the query using
-	 * the cached packed Float32 matrix for sub-millisecond scans up to 10,000+ memories.
+	 * the cached packed Float32 matrix (with single-pass inline stats, zero per-search Map allocation,
+	 * race-safe incremental cache updates, and streamed overflow paging beyond `maxVectorCandidates`).
+	 * Overflow rows are scored only when they already carry a valid stored vector: lazy backfill covers the
+	 * cached prefix, so semantic recall beyond the cap requires pre-existing embeddings (e.g. `backfillEmbeddings`).
 	 */
 	private async vectorCandidates(
 		tenantId: string,
@@ -1037,13 +1323,26 @@ export class SqliteMemoryService implements MemoryService {
 		poolSize: number,
 	): Promise<{
 		readonly topHits: Array<{ row: MemoryRow; cosine: number }>;
-		readonly allCosines: Map<string, number>;
+		readonly getCosine: (id: string) => number | undefined;
+		readonly stats: CosineStats;
+		readonly accessMetadataStale: boolean;
+		/** Access revision observed when the scan finished (to detect `recordAccess` during async reranking). */
+		readonly scanAccessRev: number | undefined;
 	}> {
 		const provider = this.embeddingProvider;
-		if (!provider) return { topHits: [], allCosines: new Map() };
+		if (!provider) {
+			return {
+				topHits: [],
+				getCosine: () => undefined,
+				stats: { count: 0, mean: 0, std: 0 },
+				accessMetadataStale: false,
+				scanAccessRev: undefined,
+			};
+		}
 
-		const scope = this.getCachedVectorScope(tenantId, userId, provider.model, includeSuperseded, kind);
-		const toEmbed = scope.stale.slice(0, this.maxBackfillPerSearch);
+		let scope = this.getCachedVectorScope(tenantId, userId, provider.model, includeSuperseded, kind);
+		const loadStamp = scope.stamp;
+		const toEmbed = this.maxBackfillPerSearch > 0 ? scope.stale.slice(0, this.maxBackfillPerSearch) : [];
 		// Queries and documents are embedded separately so asymmetric models get the right task prompt.
 		const [queryEmbedded, docEmbedded] = await Promise.all([
 			provider.embed([query], { inputType: "query" }),
@@ -1064,40 +1363,198 @@ export class SqliteMemoryService implements MemoryService {
 		if (!normQuery) throw new Error("EmbeddingProvider returned a zero-norm query vector");
 
 		const fresh: Array<{ id: string; hash: string; vec: ArrayLike<number> }> = [];
-		const extraHits: Array<{ row: MemoryRow; cosine: number }> = [];
-		const allCosines = new Map<string, number>();
-
+		const newlyNormalized: Array<{ row: MemoryRow; normDoc: Float32Array }> = [];
 		toEmbed.forEach((entry, idx) => {
 			const vec = embedded[idx + 1];
 			if (!isUsableVector(vec)) return;
 			const normDoc = l2Normalize(vec);
 			if (normDoc && normDoc.length === normQuery.length) {
-				const cos = dotProductOffset(normQuery, normDoc, 0);
-				allCosines.set(entry.row.id, cos);
-				extraHits.push({ row: entry.row, cosine: cos });
+				newlyNormalized.push({ row: entry.row, normDoc });
 			}
 			fresh.push({ id: entry.row.id, hash: entry.hash, vec });
 		});
 
-		if (fresh.length > 0) {
-			this.persistEmbeddings(tenantId, userId, provider.model, fresh);
+		// Re-check revision IMMEDIATELY before persisting embeddings: if any memory/embedding write occurred while
+		// `provider.embed` was pending (e.g. forgetMemory or another connection), do NOT fold into the stale cache;
+		// reload a coherent post-embed scope instead so prefix and overflow scans stay strictly consistent.
+		const prePersistRevs = this.readRevisions();
+		const prePersistStamp = prePersistRevs
+			? `${prePersistRevs.dv}:${prePersistRevs.mem}:${prePersistRevs.emb}`
+			: this.dbStamp();
+		const scopeUnchangedDuringEmbed = prePersistStamp === loadStamp;
+		const persistedIds = fresh.length > 0 ? this.persistEmbeddingsReturningIds(tenantId, userId, provider.model, fresh) : undefined;
+
+		if (scopeUnchangedDuringEmbed) {
+			if (persistedIds && persistedIds.size > 0) {
+				const dim = scope.dim === 0 ? normQuery.length : scope.dim;
+				const toFold =
+					dim === normQuery.length
+						? newlyNormalized.filter((item) => persistedIds.has(item.row.id) && !scope.idToIndex.has(item.row.id))
+						: [];
+				if (toFold.length === persistedIds.size && toFold.length > 0) {
+					const needed = scope.rows.length + toFold.length;
+					if (scope.dim === 0 || needed > scope.capacity) {
+						const nextCap = Math.max(needed, scope.capacity * 2, 32);
+						const nextMat = new Float32Array(nextCap * dim);
+						if (scope.rows.length > 0 && scope.dim === dim) {
+							nextMat.set(scope.matrix.subarray(0, scope.rows.length * dim));
+						}
+						scope.matrix = nextMat;
+						scope.capacity = nextCap;
+						scope.dim = dim;
+					}
+					for (const item of toFold) {
+						const idx = scope.rows.length;
+						scope.rows.push(item.row);
+						scope.idToIndex.set(item.row.id, idx);
+						scope.matrix.set(item.normDoc, idx * dim);
+					}
+					scope.stale = scope.stale.filter((s) => !persistedIds.has(s.row.id));
+					// Adopt the post-persist revision only when it is exactly our own embedding writes on top of
+					// the checked snapshot; otherwise a concurrent write must not be stamped as already folded.
+					const postPersistRevs = this.readRevisions();
+					if (
+						prePersistRevs &&
+						postPersistRevs &&
+						postPersistRevs.dv === prePersistRevs.dv &&
+						postPersistRevs.mem === prePersistRevs.mem &&
+						postPersistRevs.emb === prePersistRevs.emb + persistedIds.size
+					) {
+						scope.stamp = `${postPersistRevs.dv}:${postPersistRevs.mem}:${postPersistRevs.emb}`;
+					} else {
+						// Reload a coherent scope: the fold may be missing a concurrent write (or revisions are gone).
+						scope = this.getCachedVectorScope(tenantId, userId, provider.model, includeSuperseded, kind);
+					}
+				} else {
+					// Some persisted vector wasn't foldable (e.g., dimension change or zero-norm); reload coherently.
+					scope = this.getCachedVectorScope(tenantId, userId, provider.model, includeSuperseded, kind);
+				}
+			}
+		} else {
+			// Scope changed concurrently during async embed: reload a fresh coherent snapshot before scanning.
+			scope = this.getCachedVectorScope(tenantId, userId, provider.model, includeSuperseded, kind);
 		}
 
-		const hits: Array<{ row: MemoryRow; cosine: number }> = [...extraHits];
-		if (scope.dim === normQuery.length && scope.rows.length > 0) {
+		const extraCosines = new Map<string, number>();
+		const maxKeep = Math.max(poolSize, 1) * 2;
+		let hits: Array<{ row: MemoryRow; cosine: number }> = [];
+		const hitCutoff = Math.min(this.cosineCalibration.floor, this.cosineCalibration.floor * 0.5);
+
+		let statCount = 0;
+		let statSum = 0;
+		let statSumSq = 0;
+
+		// Single-pass scan over cached packed Float32 matrix (flat Float32Array, zero Map allocations)
+		const cachedCount = scope.rows.length;
+		const cachedCosines = scope.dim === normQuery.length && cachedCount > 0 ? new Float32Array(cachedCount) : undefined;
+		if (cachedCosines) {
 			const { matrix, rows, dim } = scope;
-			for (let i = 0; i < rows.length; i++) {
+			for (let i = 0; i < cachedCount; i++) {
 				const cos = dotProductOffset(normQuery, matrix, i * dim);
-				const row = rows[i]!;
-				allCosines.set(row.id, cos);
-				if (cos > Math.min(this.cosineCalibration.floor, this.cosineCalibration.floor * 0.5)) {
-					hits.push({ row, cosine: cos });
+				cachedCosines[i] = cos;
+				statCount += 1;
+				statSum += cos;
+				statSumSq += cos * cos;
+				if (cos > hitCutoff) {
+					hits.push({ row: rows[i]!, cosine: cos });
 				}
 			}
 		}
 
+		// Stream-scan overflow rows beyond `maxVectorCandidates` over the EXACT same ordered population
+		// (LEFT JOIN so unembedded prefix rows never shift OFFSET positions), keeping retained hits bounded.
+		if (scope.hasOverflow) {
+			const statusClause = includeSuperseded ? "m.status IN ('active', 'superseded')" : "m.status = 'active'";
+			const pageSize = Math.min(2_000, Math.max(250, this.maxVectorCandidates));
+			const overflowSql = `SELECT m.*, e.vector AS e_vector, e.content_hash AS e_hash
+				 FROM longterm_memories m
+				 LEFT JOIN memory_embeddings e
+				   ON e.memory_id = m.id AND e.model = ? AND e.tenant_id = m.tenant_id AND e.user_id = m.user_id
+				 WHERE m.tenant_id = ? AND m.user_id = ? AND ${statusClause}${kind ? " AND m.kind = ?" : ""}
+				 ORDER BY m.pinned DESC, m.updated_at DESC, m.id ASC
+				 LIMIT ? OFFSET ?`;
+			const overflowStmt = this.stmt(overflowSql);
+			let offset = this.maxVectorCandidates;
+			const queryDim = normQuery.length;
+			const trimLimit = maxKeep * 4;
+			// Page inside ONE read snapshot: every LIMIT/OFFSET page re-evaluates the ordered population, so a
+			// concurrent insert/delete/sort-key update between pages would shift offsets and silently skip rows.
+			let ownsSnapshot = false;
+			if (!this.appDb.inTransaction) {
+				try {
+					this.appDb.db.exec("BEGIN");
+					ownsSnapshot = true;
+				} catch {
+					// A transaction opened outside AppDatabase: fall back to independent page statements.
+				}
+			}
+			try {
+				for (;;) {
+					const pageParams: (string | number)[] = [provider.model, tenantId, userId];
+					if (kind) pageParams.push(kind);
+					pageParams.push(pageSize, offset);
+					const page = overflowStmt.all(...pageParams) as Array<
+						MemoryRow & { e_vector: Uint8Array | null; e_hash: string | null }
+					>;
+					if (page.length === 0) break;
+					for (const row of page) {
+						if (!row.e_vector || scope.idToIndex.has(row.id) || extraCosines.has(row.id)) continue;
+						const { e_vector: blob, e_hash: eHash, ...cleanRow } = row;
+						const text = embeddingText(cleanRow.mem_key, cleanRow.content);
+						if (eHash !== hashText(text)) continue;
+						const normDoc = tryDecodeNormalizedVector(blob);
+						if (!normDoc || normDoc.length !== queryDim) continue;
+						const cos = dotProductOffset(normQuery, normDoc, 0);
+						statCount += 1;
+						statSum += cos;
+						statSumSq += cos * cos;
+						if (cos > hitCutoff) {
+							extraCosines.set(cleanRow.id, cos);
+							hits.push({ row: cleanRow, cosine: cos });
+						}
+					}
+					if (hits.length > trimLimit) {
+						hits.sort((a, b) => b.cosine - a.cosine || (a.row.id < b.row.id ? -1 : 1));
+						hits = hits.slice(0, maxKeep);
+						// Keep the overflow cosine lookup bounded to the retained hits.
+						const keep = new Set(hits.map((h) => h.row.id));
+						for (const id of extraCosines.keys()) if (!keep.has(id)) extraCosines.delete(id);
+					}
+					if (page.length < pageSize) break;
+					offset += pageSize;
+				}
+			} finally {
+				if (ownsSnapshot) {
+					try {
+						this.appDb.db.exec("COMMIT");
+					} catch {
+						// A statement error may already have rolled the read transaction back.
+					}
+				}
+			}
+		}
+
+		const mean = statCount > 0 ? statSum / statCount : 0;
+		const stats: CosineStats = {
+			count: statCount,
+			mean,
+			std: statCount > 0 ? Math.sqrt(Math.max(0, statSumSq / statCount - mean * mean)) : 0,
+		};
+
+		const idToIndexSnapshot = scope.idToIndex;
+		const getCosine = (id: string): number | undefined => {
+			const ext = extraCosines.get(id);
+			if (ext !== undefined) return ext;
+			if (!cachedCosines) return undefined;
+			const idx = idToIndexSnapshot.get(id);
+			return idx !== undefined && idx < cachedCosines.length ? cachedCosines[idx] : undefined;
+		};
+
+		const currentAccessRev = this.readRevisions()?.acc;
+		const accessMetadataStale = currentAccessRev !== undefined && currentAccessRev !== scope.accessRev;
+
 		hits.sort((a, b) => b.cosine - a.cosine || (a.row.id < b.row.id ? -1 : 1));
-		return { topHits: hits.slice(0, Math.max(poolSize, 1) * 2), allCosines };
+		return { topHits: hits.slice(0, maxKeep), getCosine, stats, accessMetadataStale, scanAccessRev: currentAccessRev };
 	}
 
 	/**
@@ -1159,14 +1616,23 @@ export class SqliteMemoryService implements MemoryService {
 		model: string,
 		items: ReadonlyArray<{ readonly id: string; readonly hash: string; readonly vec: ArrayLike<number> }>,
 	): number {
-		if (items.length === 0) return 0;
+		return this.persistEmbeddingsReturningIds(tenantId, userId, model, items).size;
+	}
+
+	private persistEmbeddingsReturningIds(
+		tenantId: string,
+		userId: string,
+		model: string,
+		items: ReadonlyArray<{ readonly id: string; readonly hash: string; readonly vec: ArrayLike<number> }>,
+	): Set<string> {
+		const written = new Set<string>();
+		if (items.length === 0) return written;
 		const ts = this.now();
-		return this.appDb.transaction(() => {
+		this.appDb.transaction(() => {
 			const current = this.stmt(
 				"SELECT mem_key, content, status FROM longterm_memories WHERE id = ? AND tenant_id = ? AND user_id = ?",
 			);
 			const upsert = this.stmt(UPSERT_EMBEDDING_SQL);
-			let written = 0;
 			for (const item of items) {
 				const row = current.get(item.id, tenantId, userId) as
 					| { mem_key: string; content: string; status: string }
@@ -1174,10 +1640,10 @@ export class SqliteMemoryService implements MemoryService {
 				if (!row || row.status === "deleted") continue;
 				if (hashText(embeddingText(row.mem_key, row.content)) !== item.hash) continue;
 				upsert.run(item.id, tenantId, userId, model, item.vec.length, item.hash, encodeVector(item.vec), ts);
-				written += 1;
+				written.add(item.id);
 			}
-			return written;
 		});
+		return written;
 	}
 
 	async getCoreMemory(tenantId: string, userId: string, limit = 20): Promise<LongTermMemory[]> {
@@ -1680,7 +2146,7 @@ export class SqliteMemoryService implements MemoryService {
 			input.timestamp,
 			input.timestamp,
 		);
-		this.syncFts(input.id, input.tenantId, input.userId, input.key, input.content, input.kind);
+		this.syncFts(input.id, input.tenantId, input.userId, input.key, input.content, input.kind, true);
 		this.syncGraphAndTemporal(
 			input.id,
 			input.tenantId,
@@ -1690,6 +2156,7 @@ export class SqliteMemoryService implements MemoryService {
 			input.timestamp,
 			null,
 			input.timestamp,
+			true,
 		);
 	}
 
@@ -1700,8 +2167,11 @@ export class SqliteMemoryService implements MemoryService {
 		key: string,
 		content: string,
 		kind: string,
+		isNew = false,
 	): void {
-		this.stmt("DELETE FROM longterm_memories_fts WHERE memory_id = ?").run(id);
+		if (!isNew) {
+			this.stmt("DELETE FROM longterm_memories_fts WHERE memory_id = ?").run(id);
+		}
 		this.stmt(
 			`INSERT INTO longterm_memories_fts (memory_id, tenant_id, user_id, mem_key, content, kind)
 			 VALUES (?, ?, ?, ?, ?, ?)`,
@@ -1721,23 +2191,24 @@ export class SqliteMemoryService implements MemoryService {
 		validFrom: number,
 		validUntil: number | null,
 		timestamp: number,
+		isNew = false,
 	): void {
-		this.stmt("DELETE FROM memory_entity_links WHERE memory_id = ?").run(memoryId);
-		this.stmt("DELETE FROM memory_relations WHERE memory_id = ?").run(memoryId);
-		this.stmt("DELETE FROM memory_temporal_anchors WHERE memory_id = ?").run(memoryId);
+		if (!isNew) {
+			this.stmt("DELETE FROM memory_entity_links WHERE memory_id = ?").run(memoryId);
+			this.stmt("DELETE FROM memory_relations WHERE memory_id = ?").run(memoryId);
+			this.stmt("DELETE FROM memory_temporal_anchors WHERE memory_id = ?").run(memoryId);
+		}
 
-		// 1. Entities & Links
+		// 1. Entities & Links (single UPSERT ... RETURNING id halves entity SQL round-trips)
 		const entities = extractEntities(key, content);
 		if (entities.length > 0) {
-			const upsertEntity = this.stmt(
+			const upsertEntityReturning = this.stmt(
 				`INSERT INTO memory_entities (id, tenant_id, user_id, canonical_name, display_name, entity_type, updated_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(tenant_id, user_id, canonical_name) DO UPDATE SET
 				   display_name = excluded.display_name,
-				   updated_at = excluded.updated_at`,
-			);
-			const getEntityId = this.stmt(
-				`SELECT id FROM memory_entities WHERE tenant_id = ? AND user_id = ? AND canonical_name = ?`,
+				   updated_at = excluded.updated_at
+				 RETURNING id`,
 			);
 			const insertLink = this.stmt(
 				`INSERT OR REPLACE INTO memory_entity_links (memory_id, entity_id, tenant_id, user_id, weight)
@@ -1747,8 +2218,15 @@ export class SqliteMemoryService implements MemoryService {
 			const canonicalToId = new Map<string, string>();
 			for (const ent of entities) {
 				const candidateId = `ent_${crypto.randomUUID()}`;
-				upsertEntity.run(candidateId, tenantId, userId, ent.canonicalName, ent.displayName, ent.type, timestamp);
-				const row = getEntityId.get(tenantId, userId, ent.canonicalName) as { id: string } | undefined;
+				const row = upsertEntityReturning.get(
+					candidateId,
+					tenantId,
+					userId,
+					ent.canonicalName,
+					ent.displayName,
+					ent.type,
+					timestamp,
+				) as { id: string } | undefined;
 				if (!row) continue;
 				canonicalToId.set(ent.canonicalName, row.id);
 				insertLink.run(memoryId, row.id, tenantId, userId, ent.weight);
@@ -1806,31 +2284,97 @@ export class SqliteMemoryService implements MemoryService {
 		}
 	}
 
-	/** Lazily backfills graph & temporal tables for rows migrated from v1/v2 databases. */
+	/**
+	 * Bounded, data-derived staleness check for persisted graph links: re-extracts a small sample of
+	 * linked memories and compares the extracted weights with the stored link weights. Extraction is
+	 * deterministic, so any mismatch means those rows were written by an older extraction rule set.
+	 * Sampling starts from `memory_entity_links` (indexed scope scan + LIMIT) so the cost stays constant
+	 * regardless of how many memories the scope holds; the caller caches the verdict per graph revision.
+	 */
+	private graphLinksMatchCurrentExtraction(tenantId: string, userId: string): boolean {
+		const MAX_LINK_ROWS = 64;
+		const MAX_MEMORIES = 16;
+		const memoryIds = new Set<string>();
+		const linkRows = this.stmt(
+			"SELECT memory_id FROM memory_entity_links WHERE tenant_id = ? AND user_id = ? LIMIT ?",
+		).all(tenantId, userId, MAX_LINK_ROWS) as Array<{ memory_id: string }>;
+		for (const row of linkRows) {
+			memoryIds.add(row.memory_id);
+			if (memoryIds.size >= MAX_MEMORIES) break;
+		}
+
+		const memoryStmt = this.stmt(
+			`SELECT mem_key, content FROM longterm_memories
+			 WHERE id = ? AND tenant_id = ? AND user_id = ?
+			   AND status IN ('active', 'superseded') AND content != ''`,
+		);
+		const storedLinksStmt = this.stmt(
+			`SELECT e.canonical_name AS name, l.weight AS weight
+			 FROM memory_entity_links l
+			 JOIN memory_entities e ON e.id = l.entity_id
+			 WHERE l.memory_id = ?`,
+		);
+
+		for (const memoryId of memoryIds) {
+			const memory = memoryStmt.get(memoryId, tenantId, userId) as { mem_key: string; content: string } | undefined;
+			if (!memory) continue;
+			const expected = new Map<string, number>();
+			for (const entity of extractEntities(memory.mem_key, memory.content)) {
+				expected.set(entity.canonicalName, entity.weight);
+			}
+			const stored = storedLinksStmt.all(memoryId) as Array<{ name: string; weight: number }>;
+			if (stored.length !== expected.size) return false;
+			for (const link of stored) {
+				const expectedWeight = expected.get(link.name);
+				if (expectedWeight === undefined || Math.abs(expectedWeight - Number(link.weight)) > 1e-9) return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Lazily backfills graph & temporal tables for rows migrated from v1/v2 databases and refreshes
+	 * scopes whose persisted links predate the current extraction rules (cached per scope & graph revision).
+	 */
 	private ensureGraphAndTemporalBackfilled(tenantId: string, userId: string): void {
+		// Honor read-only search mode (`maxBackfillPerSearch: 0`) by never starting write transactions on search.
+		if (this.maxBackfillPerSearch === 0) return;
+		const scopeKey = `${tenantId}\0${userId}`;
+		// Tie completion to the graph revision (not just memory rows) so deleted links re-open the backfill.
+		const stamp = this.graphStamp();
+		if (this.backfilledGraphScopes.get(scopeKey) === stamp) return;
+
 		const hasLinks = this.stmt(
 			"SELECT 1 AS ok FROM memory_entity_links WHERE tenant_id = ? AND user_id = ? LIMIT 1",
 		).get(tenantId, userId);
-		if (hasLinks) return;
+		// Links are persisted, not derived, so existing rows may carry weights from an older extraction rule
+		// set. Only trust the scope when a bounded sample matches the current extractor; otherwise fall
+		// through to the rebuild transaction below (which re-extracts every row via syncGraphAndTemporal).
+		if (hasLinks && this.graphLinksMatchCurrentExtraction(tenantId, userId)) {
+			if (this.backfilledGraphScopes.size > 128) this.backfilledGraphScopes.clear();
+			this.backfilledGraphScopes.set(scopeKey, stamp);
+			return;
+		}
 
-		const rows = this.stmt(
-			`SELECT id, mem_key, content, created_at, updated_at, valid_from, valid_until, status
-			 FROM longterm_memories
-			 WHERE tenant_id = ? AND user_id = ? AND status IN ('active', 'superseded') AND content != ''
-			 LIMIT 2000`,
-		).all(tenantId, userId) as Array<{
-			id: string;
-			mem_key: string;
-			content: string;
-			created_at: number;
-			updated_at: number;
-			valid_from: number | null;
-			valid_until: number | null;
-			status: string;
-		}>;
-		if (rows.length === 0) return;
-
+		// Select the legacy rows AND record the completion stamp inside one write transaction: a sibling
+		// connection can otherwise update a memory between the SELECT and the extraction writes, and the
+		// stamp read afterwards would then mark that stale extraction as complete.
 		this.appDb.transaction(() => {
+			const rows = this.stmt(
+				`SELECT id, mem_key, content, created_at, updated_at, valid_from, valid_until, status
+				 FROM longterm_memories
+				 WHERE tenant_id = ? AND user_id = ? AND status IN ('active', 'superseded') AND content != ''
+				 LIMIT 2000`,
+			).all(tenantId, userId) as Array<{
+				id: string;
+				mem_key: string;
+				content: string;
+				created_at: number;
+				updated_at: number;
+				valid_from: number | null;
+				valid_until: number | null;
+				status: string;
+			}>;
 			for (const r of rows) {
 				this.syncGraphAndTemporal(
 					r.id,
@@ -1843,6 +2387,8 @@ export class SqliteMemoryService implements MemoryService {
 					Number(r.updated_at),
 				);
 			}
+			if (this.backfilledGraphScopes.size > 128) this.backfilledGraphScopes.clear();
+			this.backfilledGraphScopes.set(scopeKey, this.graphStamp());
 		});
 	}
 
@@ -1855,7 +2401,7 @@ export class SqliteMemoryService implements MemoryService {
 	): CachedGraphScope {
 		this.ensureGraphAndTemporalBackfilled(tenantId, userId);
 		const cacheKey = `${tenantId}\0${userId}\0${includeSuperseded ? "1" : "0"}\0${kind ?? ""}`;
-		const stamp = this.dbStamp();
+		const stamp = this.graphStamp();
 		const cached = this.graphCache.get(cacheKey);
 		if (cached && cached.stamp === stamp) {
 			return cached;
