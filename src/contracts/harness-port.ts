@@ -26,14 +26,29 @@ export interface SideQuestionAnswer {
 	readonly usage?: UsageBucketView;
 }
 
+export interface AgentProfileSummary {
+	readonly name: string;
+	readonly description: string;
+	readonly mode: ConversationMode;
+	readonly allowedToolPacks: readonly string[];
+	readonly allowedMcpServers?: readonly string[];
+	readonly maxTurns?: number;
+	readonly timeoutMs?: number;
+	readonly memoryNamespace?: string;
+}
+
 export interface CreateConversationInput {
 	readonly tenant: TenantContext;
 	readonly model?: ModelSpec;
 	readonly instructions?: string;
 	readonly enabledToolPacks?: readonly string[];
 	readonly maxTurns?: number;
-	/** Initial conversation mode (default `"execute"`). */
+	/** Initial conversation mode (default `"execute"`, or the profile's default mode). */
 	readonly mode?: ConversationMode;
+	/** Optional agent profile name (e.g. `"personal"`, `"devops-triage"`, `"devops-ops"`). */
+	readonly profile?: string;
+	/** Optional MCP server allowlist for this conversation. */
+	readonly allowedMcpServers?: readonly string[];
 }
 
 export interface ConversationInfo {
@@ -46,6 +61,8 @@ export interface ConversationInfo {
 	};
 	readonly enabledToolPacks: readonly string[];
 	readonly mode?: ConversationMode;
+	readonly profile?: string;
+	readonly parentConversationId?: string;
 }
 
 export interface SubmitMessageInput {
@@ -229,6 +246,16 @@ export interface WatchConversationOptions {
 export interface HarnessPort {
 	createConversation(input: CreateConversationInput): Promise<ConversationInfo>;
 	getConversation(conversationId: string): Promise<ConversationInfo | undefined>;
+	/** Lists conversations accessible to the caller (or tenant), newest first. */
+	listConversations(options?: {
+		readonly tenant?: TenantContext;
+		readonly tenantId?: string;
+		readonly profile?: string;
+		readonly includeSubagents?: boolean;
+		readonly limit?: number;
+	}): Promise<readonly ConversationInfo[]>;
+	/** Lists registered agent/subagent profiles (e.g. personal, devops-triage, devops-ops). */
+	listProfiles(): readonly AgentProfileSummary[];
 	/**
 	 * Forks a conversation. `overrides.tenant` is the CALLER's authenticated context: the child is owned by (and runs
 	 * with the permissions of) the caller, never the parent's stored identity, and the caller must be allowed to

@@ -1,5 +1,6 @@
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { MemoryService } from "../contracts/app-capabilities.js";
+import { ConversationMetaDoc } from "../harness/app-documents.js";
 import type { ToolPackDefinition } from "../harness/registry.js";
 import {
 	formatMemoryLine,
@@ -43,8 +44,10 @@ export function createMemoryToolPack(memory: MemoryService): ToolPackDefinition 
 			"Search long-term memories (hybrid lexical, semantic, entity-graph multi-hop, temporal) and recent unconsolidated session episodes. Safe to replay.",
 		parameters: MemorySearchParams,
 		replay: "safe",
-		execute: async (args, tenant) => {
-			const results = await memory.search(tenant.tenantId, tenant.userId, args.query, {
+		execute: async (args, tenant, api, context) => {
+			const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+			const memoryUserId = meta?.memoryUserId || tenant.userId;
+			const results = await memory.search(tenant.tenantId, memoryUserId, args.query, {
 				limit: args.limit ?? 8,
 				...(args.kind ? { kind: args.kind } : {}),
 				includeEpisodes: args.includeEpisodes ?? true,
@@ -78,7 +81,9 @@ export function createMemoryToolPack(memory: MemoryService): ToolPackDefinition 
 		description: "Pin an explicit user fact, preference, or constraint into long-term memory.",
 		parameters: MemoryPinParams,
 		replay: "unsafe",
-		execute: async (args, tenant, api) => {
+		execute: async (args, tenant, api, context) => {
+			const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+			const memoryUserId = meta?.memoryUserId || tenant.userId;
 			// Write-time screen: normalize the key and neutralize instruction-like / role-marker content.
 			const key = sanitizeMemoryKey(args.key);
 			const content = sanitizeMemoryText(args.content);
@@ -88,7 +93,7 @@ export function createMemoryToolPack(memory: MemoryService): ToolPackDefinition 
 					output: [{ type: "text", text: "Refused to pin memory: key and content must be non-empty plain facts." }],
 				};
 			}
-			const saved = await memory.pinMemory(tenant.tenantId, tenant.userId, {
+			const saved = await memory.pinMemory(tenant.tenantId, memoryUserId, {
 				key,
 				content: content.text,
 				kind: args.kind ?? "preference",
@@ -111,8 +116,10 @@ export function createMemoryToolPack(memory: MemoryService): ToolPackDefinition 
 		description: "Forget (soft-delete) a long-term memory record by ID.",
 		parameters: MemoryForgetParams,
 		replay: "unsafe",
-		execute: async (args, tenant) => {
-			const removed = await memory.forgetMemory(tenant.tenantId, tenant.userId, args.memoryId);
+		execute: async (args, tenant, api, context) => {
+			const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+			const memoryUserId = meta?.memoryUserId || tenant.userId;
+			const removed = await memory.forgetMemory(tenant.tenantId, memoryUserId, args.memoryId);
 			if (!removed) {
 				return {
 					isError: true,

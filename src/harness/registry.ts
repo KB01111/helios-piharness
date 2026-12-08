@@ -161,12 +161,28 @@ export class HarnessRegistryManager {
 			.map((m) => m.definition.name);
 	}
 
-	resolveConversationExtensionSelection(enabledToolPacks?: readonly string[]): Extension[] | undefined {
-		if (!enabledToolPacks) return undefined;
-		const wanted = new Set(enabledToolPacks);
-		const selected: Extension[] = Array.from(this.coreExtensions.values());
+	resolveConversationExtensionSelection(
+		enabledToolPacks?: readonly string[],
+		allowedMcpServers?: readonly string[] | null,
+	): Extension[] | undefined {
+		if (!enabledToolPacks && !allowedMcpServers) return undefined;
+		const wantedPacks = enabledToolPacks ? new Set(enabledToolPacks) : undefined;
+		const wantedMcp = allowedMcpServers ? new Set(allowedMcpServers) : undefined;
+
+		const selected: Extension[] = [];
+		for (const ext of this.coreExtensions.values()) {
+			if (wantedMcp && ext.name.startsWith("mcp:")) {
+				const serverName = ext.name.slice(4);
+				if (!wantedMcp.has(serverName)) continue;
+			}
+			if (wantedMcp && wantedMcp.size === 0 && ext.name === "mcp-adapter") {
+				continue;
+			}
+			selected.push(ext);
+		}
 		for (const managed of this.toolPacks.values()) {
-			if (wanted.has(managed.definition.name) && managed.enabled) {
+			if (!managed.enabled) continue;
+			if (!wantedPacks || wantedPacks.has(managed.definition.name)) {
 				selected.push(managed.extension);
 			}
 		}

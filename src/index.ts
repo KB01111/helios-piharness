@@ -36,6 +36,7 @@ import type {
 	ToolTraceItem,
 } from "./contracts/app-capabilities.js";
 import type {
+	AgentProfileSummary,
 	ConversationInfo,
 	ConversationMode,
 	CreateConversationInput,
@@ -118,6 +119,7 @@ import {
 	HttpMcpTransport,
 	McpRegistry,
 	parseMcpServersEnv,
+	StdioMcpTransport,
 	validateMcpServerUrl,
 	type McpContentItem,
 	type McpJsonRpcRequest,
@@ -128,6 +130,7 @@ import {
 	type McpToolCallResult,
 	type McpToolDescriptor,
 	type McpTransport,
+	type StdioMcpTransportOptions,
 } from "./mcp/mcp-client.js";
 import {
 	buildPermissionPolicyFromEnv,
@@ -177,8 +180,26 @@ import {
 	type SkillFrontmatter,
 } from "./extensions/skills-loader.ext.js";
 import { createSleepCycleExtension, type SleepCycleRetryOptions } from "./extensions/sleep-cycle.ext.js";
+import {
+	AgentProfileRegistry,
+	createDefaultAgentProfileRegistry,
+	DEFAULT_AGENT_PROFILES,
+	resolveProfileMemoryUserId,
+	type AgentProfileConfig,
+	type DefaultAgentProfileRegistryOptions,
+} from "./harness/agent-profiles.js";
 import { ConversationService } from "./harness/conversation-svc.js";
 import { HarnessRegistryManager } from "./harness/registry.js";
+import {
+	SqlitePersonalStore,
+	type DailyBriefing,
+	type PersonalNote,
+	type PersonalReminder,
+	type PersonalReminderStatus,
+	type PersonalTask,
+	type PersonalTaskPriority,
+	type PersonalTaskStatus,
+} from "./personal/personal-store.js";
 import { SimLog, type SimLogEntry, type SimLogEntryInput, type SimLogOutcome, type SimLogSummary } from "./learning/sim-log.js";
 import { SkillDojo, type SkillDojoEvaluation, type SkillDojoOptions } from "./learning/skill-dojo.js";
 import { SkillForge, type MinedWorkflow, type SkillForgeOptions } from "./learning/skill-forge.js";
@@ -286,6 +307,12 @@ import {
 } from "./learning/skill-promotion.js";
 import { createArtifactToolPack } from "./tools/artifact.tools.js";
 import {
+	createDokployToolPack,
+	DOKPLOY_READ_ONLY_TOOLS,
+	DOKPLOY_TOOL_PERMISSIONS,
+	type DokployToolPackOptions,
+} from "./tools/dokploy.tools.js";
+import {
 	ApprovalDecisionSignal,
 	createExampleDomainToolPack,
 	InMemoryDomainStore,
@@ -293,8 +320,30 @@ import {
 	type DomainStore,
 	type InMemoryDomainStoreHooks,
 } from "./tools/example-domain.tools.js";
+import {
+	createGitHubToolPack,
+	GITHUB_READ_ONLY_TOOLS,
+	GITHUB_TOOL_PERMISSIONS,
+	type GitHubToolPackOptions,
+} from "./tools/github.tools.js";
+import {
+	createPersonalToolPack,
+	PERSONAL_READ_ONLY_TOOLS,
+	PERSONAL_TOOL_PERMISSIONS,
+} from "./tools/personal.tools.js";
 import { createPlanToolPack, PLAN_LIMITS, renderPlan, unfinishedSteps } from "./tools/plan.tools.js";
 import { createMemoryToolPack } from "./tools/memory.tools.js";
+import {
+	createVpsSshToolPack,
+	validateSafeExecCommand,
+	VPS_READ_ONLY_TOOLS,
+	VPS_TOOL_PERMISSIONS,
+	type CommandSafetyResult,
+	type SshExecOptions,
+	type SshExecResult,
+	type SshExecutor,
+	type VpsSshToolPackOptions,
+} from "./tools/vps-ssh.tools.js";
 import {
 	createFileSearchToolPack,
 	formatFileFindOutput,
@@ -323,7 +372,7 @@ import {
 	FallbackFileSearchService,
 	type FallbackFileSearchOptions,
 } from "./search/resilient-search.js";
-import { createHttpServer } from "./transport/http-server.js";
+import { createHttpServer, type WebhookIngressOptions } from "./transport/http-server.js";
 
 export interface BootstrapHarnessOptions {
 	/**
@@ -390,6 +439,20 @@ export interface BootstrapHarnessOptions {
 	readonly mcpServers?: readonly McpServerConfig[];
 	/** Optional custom advisor model client for `advisor_consult` (defaults to `capabilities.fastModel`). */
 	readonly advisorClient?: FastModelClient;
+	/** Optional pre-built agent/subagent profile registry (defaults to built-in personal, researcher, reviewer, worker, devops-triage, devops-ops). */
+	readonly profileRegistry?: AgentProfileRegistry;
+	/** Additional or replacement agent/subagent profiles merged into the default registry. */
+	readonly extraProfiles?: readonly AgentProfileConfig[];
+	/** Per-profile overrides (e.g. custom model, timeoutMs, allowedToolPacks) merged into built-in profiles. */
+	readonly profileOverrides?: Readonly<Record<string, Partial<Omit<AgentProfileConfig, "name">>>>;
+	/** Optional custom SQLite personal assistant store (defaults to `new SqlitePersonalStore(appDb.db)`). */
+	readonly personalStore?: SqlitePersonalStore;
+	/** Optional native VPS SSH ToolPack configuration (overrides `VPS_SSH_*` env vars). */
+	readonly vpsSsh?: VpsSshToolPackOptions;
+	/** Optional native GitHub ToolPack configuration (overrides `GITHUB_*` env vars). */
+	readonly github?: GitHubToolPackOptions;
+	/** Optional native Dokploy ToolPack configuration (overrides `DOKPLOY_*` env vars). */
+	readonly dokploy?: DokployToolPackOptions;
 }
 
 export interface BootstrappedHarness {
@@ -398,6 +461,10 @@ export interface BootstrappedHarness {
 	readonly capabilities: AppCapabilities;
 	readonly testModel: TestModelController;
 	readonly domainStore: DomainStore;
+	/** SQLite-backed personal assistant store (tasks, notes, reminders). */
+	readonly personalStore: SqlitePersonalStore;
+	/** Registered agent/subagent profiles (personal, researcher, reviewer, worker, devops-triage, devops-ops, ...). */
+	readonly profileRegistry: AgentProfileRegistry;
 	readonly appDb: AppDatabase;
 	readonly simLog: SimLog;
 	readonly skillForge: SkillForge;
@@ -507,21 +574,108 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 	const skillDojo = new SkillDojo(capabilities.telemetry, { staleSkillDays: capabilities.staleSkillDays });
 	const simLog = new SimLog(appDb, { now });
 	const permissionAuditStore = new PermissionAuditStore(appDb.db, { now });
+	const personalStore = options.personalStore ?? new SqlitePersonalStore(appDb.db, { now });
 	const mcpRegistry = new McpRegistry({
 		now,
 		servers: [...config.mcpServers, ...(options.mcpServers ?? [])],
 	});
+
+	const devopsModelOverride =
+		config.devopsModel && !config.useMockModels ? { model: config.devopsModel } : undefined;
+	const profileRegistry =
+		options.profileRegistry ??
+		createDefaultAgentProfileRegistry({
+			extraProfiles: options.extraProfiles,
+			overrides: {
+				...(devopsModelOverride
+					? {
+							"devops-triage": { ...devopsModelOverride, ...options.profileOverrides?.["devops-triage"] },
+							"devops-ops": { ...devopsModelOverride, ...options.profileOverrides?.["devops-ops"] },
+						}
+					: {}),
+				...options.profileOverrides,
+			},
+		});
 
 	const envPolicy = buildPermissionPolicyFromEnv({
 		approvalRequiredTools: config.toolApprovalRequired,
 		deniedTools: config.toolDenied,
 		approvalTimeoutMs: config.toolApprovalTimeoutMs,
 	});
+	const defaultDevopsSafetyRules: readonly PermissionRule[] = config.devopsAutoApprovalPolicy
+		? [
+				{
+					tool: "mcp_dokploy__*remove*",
+					tier: "deny",
+					reason: "Destructive Dokploy resource removal is blocked by default DevOps safety policy.",
+				},
+				{
+					tool: "mcp_dokploy__*delete*",
+					tier: "deny",
+					reason: "Destructive Dokploy resource deletion is blocked by default DevOps safety policy.",
+				},
+				{
+					tool: "mcp_dokploy__*destroy*",
+					tier: "deny",
+					reason: "Destructive Dokploy resource destruction is blocked by default DevOps safety policy.",
+				},
+				{
+					tool: "mcp_dokploy__*prune*",
+					tier: "deny",
+					reason: "Destructive Dokploy pruning is blocked by default DevOps safety policy.",
+				},
+				{
+					tool: "vps_exec",
+					tier: "ask",
+					reason: "Remote VPS command execution requires explicit human approval.",
+				},
+				{
+					tool: "dokploy_redeploy",
+					tier: "ask",
+					reason: "Dokploy redeploy requires explicit human approval.",
+				},
+				{
+					tool: "dokploy_reload_application",
+					tier: "ask",
+					reason: "Dokploy application reload requires explicit human approval.",
+				},
+				{
+					tool: "dokploy_update_env",
+					tier: "ask",
+					reason: "Updating Dokploy environment variables requires explicit human approval.",
+				},
+				{
+					tool: "dokploy_control_service",
+					tier: "ask",
+					reason: "Starting or stopping a Dokploy service requires explicit human approval.",
+				},
+				{
+					tool: "github_create_branch_and_commit",
+					tier: "ask",
+					reason: "Committing changes to a GitHub repository requires explicit human approval.",
+				},
+				{
+					tool: "github_open_pr",
+					tier: "ask",
+					reason: "Opening a GitHub pull request requires explicit human approval.",
+				},
+				{
+					tool: "github_comment",
+					tier: "ask",
+					reason: "Publishing a GitHub comment requires explicit human approval.",
+				},
+				{
+					tool: "github_rerun_workflow",
+					tier: "ask",
+					reason: "Re-running a GitHub Actions workflow requires explicit human approval.",
+				},
+			]
+		: [];
 	const effectivePermissionPolicy: PermissionPolicyConfig = {
 		defaultTier: options.permissionPolicy?.defaultTier ?? envPolicy.defaultTier ?? "allow",
 		approvalTimeoutMs:
 			options.permissionPolicy?.approvalTimeoutMs ?? envPolicy.approvalTimeoutMs ?? config.toolApprovalTimeoutMs,
-		rules: [...(options.permissionPolicy?.rules ?? []), ...(envPolicy.rules ?? [])],
+		rules: [...(options.permissionPolicy?.rules ?? []), ...(envPolicy.rules ?? []), ...defaultDevopsSafetyRules],
 	};
 
 	const registryManager = new HarnessRegistryManager();
@@ -544,6 +698,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 			extraRedactionPatterns: options.security?.extraRedactionPatterns,
 			readOnlyTools: options.security?.readOnlyTools,
 			isReadOnlyTool: (toolName) => mcpRegistry.isToolReadOnly(toolName),
+			isReadOnlyProfile: (profileName) => profileRegistry.isReadOnlyProfile(profileName),
 		}),
 	);
 	// Budget enforcement runs right after the guard: it vetoes a generation (via the gated Models below)
@@ -626,12 +781,60 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 	registryManager.registerToolPack(artifactPack, { enabled: true });
 	registryManager.registerToolPack(domainBundle.pack, { enabled: true });
 	registryManager.registerToolPack(createPlanToolPack(), { enabled: true });
+	if (config.personalToolsEnabled) {
+		registryManager.registerToolPack(createPersonalToolPack(personalStore), { enabled: true });
+	}
 	if (capabilities.fileSearch) {
 		registryManager.registerToolPack(createFileSearchToolPack(capabilities.fileSearch), {
 			enabled: true,
 			deferred: config.fileSearchDeferred,
 		});
 	}
+
+	const effectiveVpsSsh: VpsSshToolPackOptions | undefined =
+		options.vpsSsh ??
+		(config.vpsSshHost
+			? {
+					host: config.vpsSshHost,
+					...(config.vpsSshUser ? { user: config.vpsSshUser } : {}),
+					...(config.vpsSshPort !== undefined ? { port: config.vpsSshPort } : {}),
+					...(config.vpsSshKeyPath ? { privateKeyPath: config.vpsSshKeyPath } : {}),
+					...(config.vpsSshKnownHostsPath ? { knownHostsPath: config.vpsSshKnownHostsPath } : {}),
+					strictHostKeyChecking: config.vpsSshStrictHostKeyChecking,
+					commandTimeoutMs: config.vpsSshTimeoutMs,
+				}
+			: undefined);
+	if (effectiveVpsSsh) {
+		registryManager.registerToolPack(createVpsSshToolPack(effectiveVpsSsh), { enabled: true });
+	}
+
+	const effectiveGitHub: GitHubToolPackOptions | undefined =
+		options.github ??
+		(config.githubToken
+			? {
+					token: config.githubToken,
+					...(config.githubApiUrl ? { apiBaseUrl: config.githubApiUrl } : {}),
+					...(config.githubDefaultOwner ? { defaultOwner: config.githubDefaultOwner } : {}),
+					...(config.githubAllowedRepos.length > 0 ? { allowedRepos: config.githubAllowedRepos } : {}),
+				}
+			: undefined);
+	if (effectiveGitHub) {
+		registryManager.registerToolPack(createGitHubToolPack(effectiveGitHub), { enabled: true });
+	}
+
+	const effectiveDokploy: DokployToolPackOptions | undefined =
+		options.dokploy ??
+		(config.dokployUrl && config.dokployApiKey
+			? {
+					baseUrl: config.dokployUrl,
+					apiKey: config.dokployApiKey,
+					timeoutMs: config.dokployTimeoutMs,
+				}
+			: undefined);
+	if (effectiveDokploy) {
+		registryManager.registerToolPack(createDokployToolPack(effectiveDokploy), { enabled: true });
+	}
+
 	if (config.subagentsEnabled) {
 		const advisorClient =
 			options.advisorClient ??
@@ -653,6 +856,10 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 				maxTurns: config.subagentMaxTurns,
 				maxParallel: config.subagentMaxParallel,
 				timeoutMs: config.subagentTimeoutMs,
+				profileRegistry,
+				registryManager,
+				auditStore: permissionAuditStore,
+				capabilities,
 			}),
 			{ enabled: true },
 		);
@@ -706,6 +913,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		budgetStore,
 		mcpRegistry,
 		permissionAuditStore,
+		profileRegistry,
 		sleepCycleTask: sleepCycle.SleepCycleTask,
 		signals: [ApprovalDecisionSignal, ToolGateApprovalSignal],
 		now,
@@ -819,6 +1027,8 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		capabilities,
 		testModel: catalog.testModel,
 		domainStore: domainBundle.store,
+		personalStore,
+		profileRegistry,
 		appDb,
 		simLog,
 		skillForge,
@@ -955,6 +1165,7 @@ export {
 	type TelemetryStore,
 	type ToolInvocationMetric,
 	type ToolTraceItem,
+	type AgentProfileSummary,
 	type ConversationInfo,
 	type ConversationMode,
 	type CreateConversationInput,
@@ -977,6 +1188,7 @@ export {
 	type UsageSummaryView,
 	// Transport
 	createHttpServer,
+	type WebhookIngressOptions,
 	// Runtime utilities (Pi-free interfaces only)
 	SingleWriterLockError,
 	NodeWakeScheduler,
@@ -1055,18 +1267,55 @@ export {
 	type PermissionPolicyConfig,
 	type PermissionDecision,
 	type PermissionAuditEntry,
-	// Subagents & Advisor
+	// Subagents, Profiles & Advisor
 	createSubagentToolPack,
 	narrowSubagentPermissions,
 	type SubagentProfile,
 	type SubagentToolPackOptions,
+	AgentProfileRegistry,
+	createDefaultAgentProfileRegistry,
+	DEFAULT_AGENT_PROFILES,
+	resolveProfileMemoryUserId,
+	type AgentProfileConfig,
+	type DefaultAgentProfileRegistryOptions,
+	// Personal Assistant & DevOps ToolPacks
+	SqlitePersonalStore,
+	createPersonalToolPack,
+	PERSONAL_READ_ONLY_TOOLS,
+	PERSONAL_TOOL_PERMISSIONS,
+	type PersonalTask,
+	type PersonalNote,
+	type PersonalReminder,
+	type DailyBriefing,
+	type PersonalTaskStatus,
+	type PersonalTaskPriority,
+	type PersonalReminderStatus,
+	createVpsSshToolPack,
+	validateSafeExecCommand,
+	VPS_READ_ONLY_TOOLS,
+	VPS_TOOL_PERMISSIONS,
+	type VpsSshToolPackOptions,
+	type SshExecutor,
+	type SshExecOptions,
+	type SshExecResult,
+	type CommandSafetyResult,
+	createGitHubToolPack,
+	GITHUB_READ_ONLY_TOOLS,
+	GITHUB_TOOL_PERMISSIONS,
+	type GitHubToolPackOptions,
+	createDokployToolPack,
+	DOKPLOY_READ_ONLY_TOOLS,
+	DOKPLOY_TOOL_PERMISSIONS,
+	type DokployToolPackOptions,
 	// MCP Adapter & Deferred Discovery
 	McpRegistry,
 	HttpMcpTransport,
+	StdioMcpTransport,
 	formatMcpToolName,
 	parseMcpServersEnv,
 	validateMcpServerUrl,
 	syncMcpServerToolsToRegistry,
+	type StdioMcpTransportOptions,
 	type McpTransport,
 	type McpServerConfig,
 	type McpServerSummary,

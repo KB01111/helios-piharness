@@ -40,6 +40,12 @@ export type ConversationMetaState = {
 	subagentDepth?: number;
 	/** Parent conversation ID when this conversation was spawned by a subagent tool. */
 	parentConversationId?: string | null;
+	/** Active agent profile name (e.g. "personal", "devops-triage", "devops-ops"). */
+	profile?: string | null;
+	/** Optional allowlist of MCP server names accessible in this conversation (null/undefined = all). */
+	allowedMcpServers?: string[] | null;
+	/** Optional distinct userId namespace used for memory reads/writes (e.g. "user:devops"). */
+	memoryUserId?: string | null;
 };
 
 export const ConversationMetaDoc = defineDoc<ConversationMetaState>({
@@ -64,6 +70,9 @@ export const ConversationMetaDoc = defineDoc<ConversationMetaState>({
 		forkedFrom: null,
 		subagentDepth: 0,
 		parentConversationId: null,
+		profile: null,
+		allowedMcpServers: null,
+		memoryUserId: null,
 	}),
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
 });
