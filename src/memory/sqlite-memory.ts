@@ -410,12 +410,6 @@ export class SqliteMemoryService implements MemoryService {
 		return rev ? `${rev.dv}:${rev.mem}:${rev.graph}` : this.dbStamp();
 	}
 
-	/** Coherent stamp for longterm_memories rows only (used by lazy backfill guard). */
-	private memoryStamp(): string {
-		const rev = this.readRevisions();
-		return rev ? `${rev.dv}:${rev.mem}` : this.dbStamp();
-	}
-
 	async recordEpisode(
 		episode: Omit<MidTermEpisode, "id" | "consolidated" | "createdAt"> & { readonly createdAt?: number },
 	): Promise<MidTermEpisode> {
@@ -1317,6 +1311,8 @@ export class SqliteMemoryService implements MemoryService {
 	 * Embeds (lazily, bounded per call) and scores in-scope memories against the query using
 	 * the cached packed Float32 matrix (with single-pass inline stats, zero per-search Map allocation,
 	 * race-safe incremental cache updates, and streamed overflow paging beyond `maxVectorCandidates`).
+	 * Overflow rows are scored only when they already carry a valid stored vector: lazy backfill covers the
+	 * cached prefix, so semantic recall beyond the cap requires pre-existing embeddings (e.g. `backfillEmbeddings`).
 	 */
 	private async vectorCandidates(
 		tenantId: string,
@@ -1381,7 +1377,11 @@ export class SqliteMemoryService implements MemoryService {
 		// Re-check revision IMMEDIATELY before persisting embeddings: if any memory/embedding write occurred while
 		// `provider.embed` was pending (e.g. forgetMemory or another connection), do NOT fold into the stale cache;
 		// reload a coherent post-embed scope instead so prefix and overflow scans stay strictly consistent.
-		const scopeUnchangedDuringEmbed = this.vectorStamp() === loadStamp;
+		const prePersistRevs = this.readRevisions();
+		const prePersistStamp = prePersistRevs
+			? `${prePersistRevs.dv}:${prePersistRevs.mem}:${prePersistRevs.emb}`
+			: this.dbStamp();
+		const scopeUnchangedDuringEmbed = prePersistStamp === loadStamp;
 		const persistedIds = fresh.length > 0 ? this.persistEmbeddingsReturningIds(tenantId, userId, provider.model, fresh) : undefined;
 
 		if (scopeUnchangedDuringEmbed) {
@@ -1410,7 +1410,21 @@ export class SqliteMemoryService implements MemoryService {
 						scope.matrix.set(item.normDoc, idx * dim);
 					}
 					scope.stale = scope.stale.filter((s) => !persistedIds.has(s.row.id));
-					scope.stamp = this.vectorStamp();
+					// Adopt the post-persist revision only when it is exactly our own embedding writes on top of
+					// the checked snapshot; otherwise a concurrent write must not be stamped as already folded.
+					const postPersistRevs = this.readRevisions();
+					if (
+						prePersistRevs &&
+						postPersistRevs &&
+						postPersistRevs.dv === prePersistRevs.dv &&
+						postPersistRevs.mem === prePersistRevs.mem &&
+						postPersistRevs.emb === prePersistRevs.emb + persistedIds.size
+					) {
+						scope.stamp = `${postPersistRevs.dv}:${postPersistRevs.mem}:${postPersistRevs.emb}`;
+					} else {
+						// Reload a coherent scope: the fold may be missing a concurrent write (or revisions are gone).
+						scope = this.getCachedVectorScope(tenantId, userId, provider.model, includeSuperseded, kind);
+					}
 				} else {
 					// Some persisted vector wasn't foldable (e.g., dimension change or zero-norm); reload coherently.
 					scope = this.getCachedVectorScope(tenantId, userId, provider.model, includeSuperseded, kind);
@@ -1463,39 +1477,60 @@ export class SqliteMemoryService implements MemoryService {
 			let offset = this.maxVectorCandidates;
 			const queryDim = normQuery.length;
 			const trimLimit = maxKeep * 4;
-			for (;;) {
-				const pageParams: (string | number)[] = [provider.model, tenantId, userId];
-				if (kind) pageParams.push(kind);
-				pageParams.push(pageSize, offset);
-				const page = overflowStmt.all(...pageParams) as Array<
-					MemoryRow & { e_vector: Uint8Array | null; e_hash: string | null }
-				>;
-				if (page.length === 0) break;
-				for (const row of page) {
-					if (!row.e_vector || scope.idToIndex.has(row.id) || extraCosines.has(row.id)) continue;
-					const { e_vector: blob, e_hash: eHash, ...cleanRow } = row;
-					const text = embeddingText(cleanRow.mem_key, cleanRow.content);
-					if (eHash !== hashText(text)) continue;
-					const normDoc = tryDecodeNormalizedVector(blob);
-					if (!normDoc || normDoc.length !== queryDim) continue;
-					const cos = dotProductOffset(normQuery, normDoc, 0);
-					statCount += 1;
-					statSum += cos;
-					statSumSq += cos * cos;
-					if (cos > hitCutoff) {
-						extraCosines.set(cleanRow.id, cos);
-						hits.push({ row: cleanRow, cosine: cos });
+			// Page inside ONE read snapshot: every LIMIT/OFFSET page re-evaluates the ordered population, so a
+			// concurrent insert/delete/sort-key update between pages would shift offsets and silently skip rows.
+			let ownsSnapshot = false;
+			if (!this.appDb.inTransaction) {
+				try {
+					this.appDb.db.exec("BEGIN");
+					ownsSnapshot = true;
+				} catch {
+					// A transaction opened outside AppDatabase: fall back to independent page statements.
+				}
+			}
+			try {
+				for (;;) {
+					const pageParams: (string | number)[] = [provider.model, tenantId, userId];
+					if (kind) pageParams.push(kind);
+					pageParams.push(pageSize, offset);
+					const page = overflowStmt.all(...pageParams) as Array<
+						MemoryRow & { e_vector: Uint8Array | null; e_hash: string | null }
+					>;
+					if (page.length === 0) break;
+					for (const row of page) {
+						if (!row.e_vector || scope.idToIndex.has(row.id) || extraCosines.has(row.id)) continue;
+						const { e_vector: blob, e_hash: eHash, ...cleanRow } = row;
+						const text = embeddingText(cleanRow.mem_key, cleanRow.content);
+						if (eHash !== hashText(text)) continue;
+						const normDoc = tryDecodeNormalizedVector(blob);
+						if (!normDoc || normDoc.length !== queryDim) continue;
+						const cos = dotProductOffset(normQuery, normDoc, 0);
+						statCount += 1;
+						statSum += cos;
+						statSumSq += cos * cos;
+						if (cos > hitCutoff) {
+							extraCosines.set(cleanRow.id, cos);
+							hits.push({ row: cleanRow, cosine: cos });
+						}
+					}
+					if (hits.length > trimLimit) {
+						hits.sort((a, b) => b.cosine - a.cosine || (a.row.id < b.row.id ? -1 : 1));
+						hits = hits.slice(0, maxKeep);
+						// Keep the overflow cosine lookup bounded to the retained hits.
+						const keep = new Set(hits.map((h) => h.row.id));
+						for (const id of extraCosines.keys()) if (!keep.has(id)) extraCosines.delete(id);
+					}
+					if (page.length < pageSize) break;
+					offset += pageSize;
+				}
+			} finally {
+				if (ownsSnapshot) {
+					try {
+						this.appDb.db.exec("COMMIT");
+					} catch {
+						// A statement error may already have rolled the read transaction back.
 					}
 				}
-				if (hits.length > trimLimit) {
-					hits.sort((a, b) => b.cosine - a.cosine || (a.row.id < b.row.id ? -1 : 1));
-					hits = hits.slice(0, maxKeep);
-					// Keep the overflow cosine lookup bounded to the retained hits.
-					const keep = new Set(hits.map((h) => h.row.id));
-					for (const id of extraCosines.keys()) if (!keep.has(id)) extraCosines.delete(id);
-				}
-				if (page.length < pageSize) break;
-				offset += pageSize;
 			}
 		}
 
@@ -2249,57 +2284,112 @@ export class SqliteMemoryService implements MemoryService {
 		}
 	}
 
-	/** Lazily backfills graph & temporal tables for rows migrated from v1/v2 databases (cached per scope & memory revision). */
+	/**
+	 * Bounded, data-derived staleness check for persisted graph links: re-extracts a small sample of
+	 * linked memories and compares the extracted weights with the stored link weights. Extraction is
+	 * deterministic, so any mismatch means those rows were written by an older extraction rule set.
+	 * Sampling starts from `memory_entity_links` (indexed scope scan + LIMIT) so the cost stays constant
+	 * regardless of how many memories the scope holds; the caller caches the verdict per graph revision.
+	 */
+	private graphLinksMatchCurrentExtraction(tenantId: string, userId: string): boolean {
+		const MAX_LINK_ROWS = 64;
+		const MAX_MEMORIES = 16;
+		const memoryIds = new Set<string>();
+		const linkRows = this.stmt(
+			"SELECT memory_id FROM memory_entity_links WHERE tenant_id = ? AND user_id = ? LIMIT ?",
+		).all(tenantId, userId, MAX_LINK_ROWS) as Array<{ memory_id: string }>;
+		for (const row of linkRows) {
+			memoryIds.add(row.memory_id);
+			if (memoryIds.size >= MAX_MEMORIES) break;
+		}
+
+		const memoryStmt = this.stmt(
+			`SELECT mem_key, content FROM longterm_memories
+			 WHERE id = ? AND tenant_id = ? AND user_id = ?
+			   AND status IN ('active', 'superseded') AND content != ''`,
+		);
+		const storedLinksStmt = this.stmt(
+			`SELECT e.canonical_name AS name, l.weight AS weight
+			 FROM memory_entity_links l
+			 JOIN memory_entities e ON e.id = l.entity_id
+			 WHERE l.memory_id = ?`,
+		);
+
+		for (const memoryId of memoryIds) {
+			const memory = memoryStmt.get(memoryId, tenantId, userId) as { mem_key: string; content: string } | undefined;
+			if (!memory) continue;
+			const expected = new Map<string, number>();
+			for (const entity of extractEntities(memory.mem_key, memory.content)) {
+				expected.set(entity.canonicalName, entity.weight);
+			}
+			const stored = storedLinksStmt.all(memoryId) as Array<{ name: string; weight: number }>;
+			if (stored.length !== expected.size) return false;
+			for (const link of stored) {
+				const expectedWeight = expected.get(link.name);
+				if (expectedWeight === undefined || Math.abs(expectedWeight - Number(link.weight)) > 1e-9) return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Lazily backfills graph & temporal tables for rows migrated from v1/v2 databases and refreshes
+	 * scopes whose persisted links predate the current extraction rules (cached per scope & graph revision).
+	 */
 	private ensureGraphAndTemporalBackfilled(tenantId: string, userId: string): void {
 		// Honor read-only search mode (`maxBackfillPerSearch: 0`) by never starting write transactions on search.
 		if (this.maxBackfillPerSearch === 0) return;
 		const scopeKey = `${tenantId}\0${userId}`;
-		const memStamp = this.memoryStamp();
-		if (this.backfilledGraphScopes.get(scopeKey) === memStamp) return;
+		// Tie completion to the graph revision (not just memory rows) so deleted links re-open the backfill.
+		const stamp = this.graphStamp();
+		if (this.backfilledGraphScopes.get(scopeKey) === stamp) return;
 
 		const hasLinks = this.stmt(
 			"SELECT 1 AS ok FROM memory_entity_links WHERE tenant_id = ? AND user_id = ? LIMIT 1",
 		).get(tenantId, userId);
-		if (hasLinks) {
+		// Links are persisted, not derived, so existing rows may carry weights from an older extraction rule
+		// set. Only trust the scope when a bounded sample matches the current extractor; otherwise fall
+		// through to the rebuild transaction below (which re-extracts every row via syncGraphAndTemporal).
+		if (hasLinks && this.graphLinksMatchCurrentExtraction(tenantId, userId)) {
 			if (this.backfilledGraphScopes.size > 128) this.backfilledGraphScopes.clear();
-			this.backfilledGraphScopes.set(scopeKey, memStamp);
+			this.backfilledGraphScopes.set(scopeKey, stamp);
 			return;
 		}
 
-		const rows = this.stmt(
-			`SELECT id, mem_key, content, created_at, updated_at, valid_from, valid_until, status
-			 FROM longterm_memories
-			 WHERE tenant_id = ? AND user_id = ? AND status IN ('active', 'superseded') AND content != ''
-			 LIMIT 2000`,
-		).all(tenantId, userId) as Array<{
-			id: string;
-			mem_key: string;
-			content: string;
-			created_at: number;
-			updated_at: number;
-			valid_from: number | null;
-			valid_until: number | null;
-			status: string;
-		}>;
-		if (rows.length > 0) {
-			this.appDb.transaction(() => {
-				for (const r of rows) {
-					this.syncGraphAndTemporal(
-						r.id,
-						tenantId,
-						userId,
-						r.mem_key,
-						r.content,
-						Number(r.valid_from ?? r.created_at),
-						r.valid_until !== null ? Number(r.valid_until) : r.status === "superseded" ? Number(r.updated_at) : null,
-						Number(r.updated_at),
-					);
-				}
-			});
-		}
-
-		if (this.backfilledGraphScopes.size > 128) this.backfilledGraphScopes.clear();
-		this.backfilledGraphScopes.set(scopeKey, this.memoryStamp());
+		// Select the legacy rows AND record the completion stamp inside one write transaction: a sibling
+		// connection can otherwise update a memory between the SELECT and the extraction writes, and the
+		// stamp read afterwards would then mark that stale extraction as complete.
+		this.appDb.transaction(() => {
+			const rows = this.stmt(
+				`SELECT id, mem_key, content, created_at, updated_at, valid_from, valid_until, status
+				 FROM longterm_memories
+				 WHERE tenant_id = ? AND user_id = ? AND status IN ('active', 'superseded') AND content != ''
+				 LIMIT 2000`,
+			).all(tenantId, userId) as Array<{
+				id: string;
+				mem_key: string;
+				content: string;
+				created_at: number;
+				updated_at: number;
+				valid_from: number | null;
+				valid_until: number | null;
+				status: string;
+			}>;
+			for (const r of rows) {
+				this.syncGraphAndTemporal(
+					r.id,
+					tenantId,
+					userId,
+					r.mem_key,
+					r.content,
+					Number(r.valid_from ?? r.created_at),
+					r.valid_until !== null ? Number(r.valid_until) : r.status === "superseded" ? Number(r.updated_at) : null,
+					Number(r.updated_at),
+				);
+			}
+			if (this.backfilledGraphScopes.size > 128) this.backfilledGraphScopes.clear();
+			this.backfilledGraphScopes.set(scopeKey, this.graphStamp());
+		});
 	}
 
 	/** Loads or returns the version-coherent in-memory bipartite graph for `(tenantId, userId, status, kind)`. */

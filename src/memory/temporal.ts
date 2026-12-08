@@ -318,7 +318,17 @@ export interface HistoricalIntent {
 }
 
 const STRONG_HISTORICAL_RE =
-	/\b(?:previously|formerly|originally|initially|prior\s+to|used\s+to|(?:did|didn['’]t)\s+(?:[\p{L}\p{N}.'’-]+\s+){1,3}use\s+to|in\s+the\s+past|at\s+first(?!\s+(?:glance|sight|look|blush))|before\s+(?:i|we|they|you|it)\s+(?:switched|migrated|moved|upgraded|replaced|changed|adopted|transitioned|started\s+using)\b|(?:what|which|where|who|how)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,6}(?:did|was|were|had)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,5}before\s+(?!(?!switching\b|migrating\b|moving\b|upgrading\b|changing\b|adopting\b|replacing\b)\p{L}+ing\b)|(?:what|which|who)\s+(?:was|were)\s+(?:my|our|the|his|her|their)\s+(?:old|previous|original|prior|former|initial|earlier)\b|(?:old|previous|prior|former|original|earlier)\s+(?:version|choice|setup|tool|provider|system|stack|model|config|configuration)\b|(?:what|which)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,4}(?:was\s+replaced\s+by|came\s+before|did\s+[\p{L}\p{N}.'’-]+\s+replace)\b)/iu;
+	/\b(?:previously|formerly|originally|prior\s+to|used\s+to|(?:did|didn['']t)\s+(?:[\p{L}\p{N}.''-]+\s+){1,3}use\s+to|in\s+the\s+past|before\s+(?:i|we|they|you|it)\s+(?:switched|migrated|moved|upgraded|replaced|changed|adopted|transitioned|started\s+using)\b|(?:what|which|where|who|how)\s+(?:[\p{L}\p{N}.''-]+\s+){0,6}(?:did|was|were|had)\s+(?:[\p{L}\p{N}.''-]+\s+){0,5}before\s+(?!(?!switching\b|migrating\b|moving\b|upgrading\b|changing\b|adopting\b|replacing\b)\p{L}+ing\b)|(?:did|was|were|had)\s+(?:[\p{L}\p{N}.''-]+\s+){0,6}before\s+(?:(?:i|we|they|you|it)\s+)?(?:switching|transitioning|migrating|moving|upgrading|changing|adopting|replacing)\s+from\b|(?:what|which|who)\s+(?:was|were)\s+(?:my|our|the|his|her|their)\s+(?:old|previous|original|prior|former|initial|earlier)\b|(?:old|previous|prior|former|original|earlier)\s+(?:version|choice|setup|tool|provider|system|stack|model|config|configuration)\b|(?:what|which)\s+(?:[\p{L}\p{N}.''-]+\s+){0,4}(?:was\s+replaced\s+by|came\s+before|did\s+[\p{L}\p{N}.''-]+\s+replace)\b)/iu;
+
+// Ambiguous markers ("at first", "initially") can open present-tense procedural questions
+// ("At first, what should I do?", "How does the cache work initially?"), so they only count
+// as historical when the query itself is a past-state question ("What did I use initially?",
+// "Where was it initially deployed?"). Incidental past-tense wording such as "I was wondering"
+// must not enable superseded-memory routing.
+const AMBIGUOUS_HISTORICAL_RE = /\b(?:at\s+first(?!\s+(?:glance|sight|look|blush))|initially)\b/iu;
+
+const PAST_STATE_EVIDENCE_RE =
+	/\b(?:what|which|where|who|how|when)\s+(?:[\p{L}\p{N}.''-]+\s+){0,6}(?:did|didn['']t|was|were|had)\b|\bused\s+to\b/iu;
 
 const AFTER_REPLACE_WITH_RE =
 	/\b(?:before\s+(?:(?:i|we|they|you|it)\s+)?)?(?:replacing|replaced)\s+(?:[^?!,.]|\.(?=\S)){1,40}?\s+with\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
@@ -326,22 +336,32 @@ const AFTER_REPLACE_WITH_RE =
 const BARE_BEFORE_REPLACING_RE = /\bbefore\s+(?:(?:i|we|they|you|it)\s+)?(?:replacing|replaced)\b/i;
 
 const AFTER_PIVOT_RE =
-	/\b(?:before(?:\s+(?:(?:i|we|they|you|it)\s+)?(?:(?:switching|migrating|moving|upgrading|changing|transitioning|switched|migrated|moved|upgraded|changed|transitioned)\s+to|adopting|adopted|started\s+using))?|prior\s+to|replaced\s+by)\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
+	/\b(?:before(?:\s+(?:(?:i|we|they|you|it)\s+)?(?:(?:switching|migrating|moving|upgrading|changing|transitioning|switched|migrated|moved|upgraded|changed|transitioned)(?:\s+to)?|adopting|adopted|started\s+using))?|prior\s+to|replaced\s+by)\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
+
+// "before … from X to Y" names the *current* state after "to" (Y); the pre-pivot "from X"
+// must not become the excluded-current hint, or the historical answer (X) is down-ranked.
+const FROM_TO_PIVOT_RE =
+	/\b(?:before|prior\s+to|previously|formerly|originally|used\s+to|replacing|replaced)[^?!.]{0,40}?\bfrom\s+[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?\s+to\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
 
 export function detectHistoricalIntent(query: string): HistoricalIntent {
 	const bounded = query.length > MAX_TEMPORAL_CHARS ? query.slice(0, MAX_TEMPORAL_CHARS) : query;
-	if (!STRONG_HISTORICAL_RE.test(bounded)) {
+	const strongHistorical = STRONG_HISTORICAL_RE.test(bounded);
+	const ambiguousHistorical = AMBIGUOUS_HISTORICAL_RE.test(bounded) && PAST_STATE_EVIDENCE_RE.test(bounded);
+	if (!strongHistorical && !ambiguousHistorical) {
 		return { isHistorical: false, excludeCurrentHintTokens: [] };
 	}
 
 	const hints: string[] = [];
 	const replaceWithMatch = AFTER_REPLACE_WITH_RE.exec(bounded);
-	const pivotCapture = replaceWithMatch?.[1] ?? (BARE_BEFORE_REPLACING_RE.test(bounded) ? undefined : AFTER_PIVOT_RE.exec(bounded)?.[1]);
+	const pivotCapture =
+		FROM_TO_PIVOT_RE.exec(bounded)?.[1] ??
+		replaceWithMatch?.[1] ??
+		(BARE_BEFORE_REPLACING_RE.test(bounded) ? undefined : AFTER_PIVOT_RE.exec(bounded)?.[1]);
 	if (pivotCapture) {
 		const toks = pivotCapture
 			.toLowerCase()
 			.split(/[^a-z0-9]+/)
-			.filter((t) => t.length >= 2 && !/^(?:the|to|in|on|at|for|my|our|we|i)$/.test(t));
+			.filter((t) => t.length >= 2 && !/^(?:the|to|in|on|at|for|my|our|we|i|from)$/.test(t));
 		hints.push(...toks);
 	}
 

@@ -147,8 +147,9 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 		const rawTokens = sentence.split(/\s+/).filter(Boolean);
 		let span: string[] = [];
 		let spanStartedAtBoundary = false;
+		let spanStartedAtHeading = false;
 
-		const flushSpan = (): void => {
+		const flushSpan = (endedAtHeading = false): void => {
 			if (span.length === 0) return;
 			// Trim leading generic words if span has >1 word (e.g. "Our shelter" or "In March" won't leak)
 			while (span.length > 0) {
@@ -170,6 +171,7 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 			}
 			if (span.length === 0) {
 				spanStartedAtBoundary = false;
+				spanStartedAtHeading = false;
 				return;
 			}
 
@@ -184,24 +186,31 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 			} else {
 				const single = span[0]!;
 				const isAcronym = ACRONYM_RE.test(single);
-				// Sentence-initial / list-heading single capitalized words are often ordinary nouns ("Required", "Bus");
-				// assign lower weight unless the same term also appears mid-sentence or is an acronym.
-				const weight = isAcronym ? 1.0 : spanStartedAtBoundary ? 0.58 : 0.92;
+				// Sentence-initial / list-heading single capitalized words are often ordinary nouns ("Required", "Bus").
+				// Discount only heading-like occurrences (after a list/heading marker, or before a colon); a plain
+				// prose sentence start stays at full strength so genuine proper nouns ("Socrates") survive.
+				const isHeading = spanStartedAtBoundary && (spanStartedAtHeading || endedAtHeading);
+				const weight = isAcronym ? 1.0 : isHeading ? 0.58 : 0.92;
 				addEntity(entities, single, isAcronym ? "acronym" : "entity", weight);
 			}
 			span = [];
 			spanStartedAtBoundary = false;
+			spanStartedAtHeading = false;
 		};
 
 		let atClauseStart = true;
+		let afterMarker = false;
 		for (let i = 0; i < rawTokens.length; i++) {
 			const rawTok = rawTokens[i]!;
 			// Markdown list/heading markers or trailing colons start a fresh clause (avoid turning bullet labels into proper nouns)
 			if (/^(?:\d+[.)]|[-*•#]+)$/.test(rawTok)) {
 				flushSpan();
 				atClauseStart = true;
+				afterMarker = true;
 				continue;
 			}
+			const startedAfterMarker = afterMarker;
+			afterMarker = false;
 			const hasHardBreakAfter = /[,;:!?)\]]$/.test(rawTok);
 			const nextClauseStart = /[:!?]$/.test(rawTok);
 			let cleaned = rawTok.replace(/^[\s"'([{]+|[\s"',;:!?)\]}]+$/g, "");
@@ -220,10 +229,13 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 				addEntity(entities, noPossessive, "identifier", 1.05);
 				// Also allow mixed-case brand/tech names (e.g. MobileNetV3, ClickHouse, HashiCorp, PostgreSQL) to stay in spans
 				if (/^[A-Z]/.test(noPossessive) && !noPossessive.includes("_")) {
-					if (span.length === 0) spanStartedAtBoundary = atClauseStart;
+					if (span.length === 0) {
+						spanStartedAtBoundary = atClauseStart;
+						spanStartedAtHeading = atClauseStart && startedAfterMarker;
+					}
 					span.push(noPossessive);
 					atClauseStart = nextClauseStart;
-					if (hasHardBreakAfter) flushSpan();
+					if (hasHardBreakAfter) flushSpan(nextClauseStart);
 					continue;
 				}
 				flushSpan();
@@ -233,7 +245,10 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 
 			// Honorifics like "Dr." or "Mrs."
 			if (/^(?:Dr|Mr|Mrs|Ms|Prof)\.$/i.test(cleaned)) {
-				if (span.length === 0) spanStartedAtBoundary = atClauseStart;
+				if (span.length === 0) {
+					spanStartedAtBoundary = atClauseStart;
+					spanStartedAtHeading = atClauseStart && startedAfterMarker;
+				}
 				span.push(cleaned);
 				atClauseStart = false;
 				continue;
@@ -256,7 +271,7 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 				} else {
 					span.push(noPossessive);
 					atClauseStart = nextClauseStart;
-					if (hasHardBreakAfter) flushSpan();
+					if (hasHardBreakAfter) flushSpan(nextClauseStart);
 					continue;
 				}
 			}
@@ -275,10 +290,13 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 					atClauseStart = nextClauseStart;
 					continue;
 				}
-				if (span.length === 0) spanStartedAtBoundary = atClauseStart;
+				if (span.length === 0) {
+					spanStartedAtBoundary = atClauseStart;
+					spanStartedAtHeading = atClauseStart && startedAfterMarker;
+				}
 				span.push(noPossessive);
 				atClauseStart = nextClauseStart;
-				if (hasHardBreakAfter) flushSpan();
+				if (hasHardBreakAfter) flushSpan(nextClauseStart);
 			} else {
 				flushSpan();
 				atClauseStart = nextClauseStart;
