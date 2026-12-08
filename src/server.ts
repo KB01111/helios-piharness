@@ -120,6 +120,16 @@ async function main(): Promise<void> {
 		logger,
 		auth,
 		...(activeRuntime.improvements ? { improvements: activeRuntime.improvements } : {}),
+		...(config.webhookSecret
+			? {
+					webhook: {
+						secret: config.webhookSecret,
+						tenantId: config.webhookTenantId,
+						userId: config.webhookUserId,
+						profile: config.webhookProfile,
+					},
+				}
+			: {}),
 		publicPaths: ["/health", "/ready"],
 		registerPublicRoutes: (hono) => {
 			// Public verdict only ({status}); version/check details require an authenticated request.

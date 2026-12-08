@@ -1,12 +1,15 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { matchesToolPattern } from "../security/permission-policy.js";
+
 /**
  * Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 client & lazy server registry.
  *
  * Inspired by `pi-mcp-adapter` and `antiproton`:
  * - Lazy server startup & metadata caching (no startup blocking, minimal prompt overhead).
- * - Credentials (`headers`) stay inside the transport and are NEVER surfaced to the model
+ * - Credentials (`headers`, `env`) stay inside the transport and are NEVER surfaced to the model
  *   or returned by status/list endpoints.
- * - Pluggable `McpTransport` supports Streamable HTTP (JSON + SSE) out of the box as well
- *   as custom in-process / stdio / test transports.
+ * - Pluggable `McpTransport` supports Streamable HTTP (JSON + SSE) and Stdio child processes
+ *   out of the box as well as custom in-process / test transports.
  */
 
 export interface McpJsonRpcRequest {
@@ -62,10 +65,18 @@ export interface McpToolCallResult {
 export interface McpServerConfig {
 	/** Stable identifier used to namespace tools as `mcp_<name>__<tool>`. */
 	readonly name: string;
-	/** Streamable HTTP / JSON-RPC endpoint URL (required unless custom `transport` is supplied). */
+	/** Streamable HTTP / JSON-RPC endpoint URL (required unless `command` or custom `transport` is supplied). */
 	readonly url?: string;
-	/** Optional custom headers (e.g. Authorization). Never logged or exposed to the LLM. */
+	/** Optional custom headers for HTTP transport (e.g. Authorization). Never logged or exposed to the LLM. */
 	readonly headers?: Readonly<Record<string, string>>;
+	/** Stdio executable command to spawn (alternative to `url` or `transport`). */
+	readonly command?: string;
+	/** Arguments passed to the stdio `command`. */
+	readonly args?: readonly string[];
+	/** Extra environment variables for the stdio child process. Never logged or exposed by `listServers()`. */
+	readonly env?: Readonly<Record<string, string>>;
+	/** Optional working directory for the stdio child process. */
+	readonly cwd?: string;
 	/** Custom transport (stdio wrapper, in-process server, or test double). */
 	readonly transport?: McpTransport;
 	/** Per-request timeout in milliseconds (default 30_000). */
@@ -74,6 +85,8 @@ export interface McpServerConfig {
 	readonly cacheTtlMs?: number;
 	/** Mark all tools from this server as read-only when server omits `annotations.readOnlyHint`. */
 	readonly readOnly?: boolean;
+	/** Glob patterns matching raw MCP tool names (e.g. `"*-one"`, `"*-all*"`, `"*-readLogs"`) treated as read-only. */
+	readonly readOnlyTools?: readonly string[];
 	/** Human description shown in `mcp_list_servers`. */
 	readonly description?: string;
 }
@@ -237,6 +250,288 @@ export class HttpMcpTransport implements McpTransport {
 	}
 }
 
+export interface StdioMcpTransportOptions {
+	readonly command: string;
+	readonly args?: readonly string[];
+	readonly env?: Readonly<Record<string, string>>;
+	readonly cwd?: string;
+	readonly timeoutMs?: number;
+	readonly maxResponseBytes?: number;
+}
+
+interface PendingStdioRequest {
+	readonly resolve: (response: McpJsonRpcResponse) => void;
+	readonly reject: (error: Error) => void;
+	readonly timer: ReturnType<typeof setTimeout>;
+	readonly cleanupAbort?: () => void;
+}
+
+/**
+ * MCP Stdio JSON-RPC 2.0 transport over newline-delimited stdin/stdout of a lazily spawned child process.
+ * Environment variables passed in `env` stay internal to the child process and are never exposed or logged.
+ */
+export class StdioMcpTransport implements McpTransport {
+	private readonly command: string;
+	private readonly args: readonly string[];
+	private readonly env: Readonly<Record<string, string>> | undefined;
+	private readonly cwd: string | undefined;
+	private readonly timeoutMs: number;
+	private readonly maxResponseBytes: number;
+	private child: ChildProcessWithoutNullStreams | undefined;
+	private closed = false;
+	private stdoutChunks: Buffer[] = [];
+	private stdoutBufferedBytes = 0;
+	private stderrTail = "";
+	private readonly pending = new Map<string, PendingStdioRequest>();
+
+	constructor(options: StdioMcpTransportOptions) {
+		const trimmed = options.command.trim();
+		if (!trimmed) {
+			throw new Error("StdioMcpTransport requires a non-empty command");
+		}
+		this.command = trimmed;
+		this.args = options.args ? [...options.args] : [];
+		this.env = options.env ? { ...options.env } : undefined;
+		this.cwd = options.cwd;
+		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+	}
+
+	async send(request: McpJsonRpcRequest, signal?: AbortSignal): Promise<McpJsonRpcResponse> {
+		if (this.closed) {
+			throw new Error("MCP stdio transport is closed");
+		}
+		if (signal?.aborted) {
+			throw signal.reason instanceof Error ? signal.reason : new Error("MCP stdio request aborted");
+		}
+
+		const child = this.ensureProcess();
+		const idKey = String(request.id);
+		if (this.pending.has(idKey)) {
+			throw new Error(`Duplicate pending MCP stdio JSON-RPC id "${idKey}"`);
+		}
+
+		return new Promise<McpJsonRpcResponse>((resolve, reject) => {
+			const cleanup = (): void => {
+				const entry = this.pending.get(idKey);
+				if (!entry) return;
+				clearTimeout(entry.timer);
+				entry.cleanupAbort?.();
+				this.pending.delete(idKey);
+			};
+
+			const timer = setTimeout(() => {
+				cleanup();
+				reject(new Error(`MCP stdio request timed out after ${this.timeoutMs}ms`));
+			}, this.timeoutMs);
+			timer.unref?.();
+
+			let cleanupAbort: (() => void) | undefined;
+			if (signal) {
+				const onAbort = () => {
+					cleanup();
+					reject(signal.reason instanceof Error ? signal.reason : new Error("MCP stdio request aborted"));
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+				cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+			}
+
+			this.pending.set(idKey, {
+				resolve: (response) => {
+					cleanup();
+					resolve(response);
+				},
+				reject: (error) => {
+					cleanup();
+					reject(error);
+				},
+				timer,
+				cleanupAbort,
+			});
+
+			const payload = `${JSON.stringify(request)}\n`;
+			child.stdin.write(payload, "utf8", (err) => {
+				if (err) {
+					const entry = this.pending.get(idKey);
+					entry?.reject(new Error(`MCP stdio write failed: ${err.message}`));
+				}
+			});
+		});
+	}
+
+	async close(): Promise<void> {
+		this.closed = true;
+		this.rejectAllPending(new Error("MCP stdio transport closed"));
+		const proc = this.child;
+		this.child = undefined;
+		this.stdoutChunks = [];
+		this.stdoutBufferedBytes = 0;
+		if (!proc) return;
+
+		await new Promise<void>((resolve) => {
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(forceTimer);
+				resolve();
+			};
+
+			if (proc.exitCode !== null || proc.killed) {
+				finish();
+				return;
+			}
+
+			proc.once("exit", finish);
+			proc.once("close", finish);
+			proc.once("error", finish);
+
+			try {
+				proc.stdin.end();
+			} catch {
+				// ignore stdin close errors
+			}
+			try {
+				proc.kill();
+			} catch {
+				// ignore kill errors
+			}
+
+			const forceTimer = setTimeout(() => {
+				try {
+					proc.kill("SIGKILL");
+				} catch {
+					// ignore
+				}
+				finish();
+			}, 1500);
+			forceTimer.unref?.();
+		});
+	}
+
+	private ensureProcess(): ChildProcessWithoutNullStreams {
+		if (this.child && this.child.exitCode === null && !this.child.killed) {
+			return this.child;
+		}
+		this.stdoutChunks = [];
+		this.stdoutBufferedBytes = 0;
+		this.stderrTail = "";
+
+		const proc = spawn(this.command, [...this.args], {
+			...(this.cwd ? { cwd: this.cwd } : {}),
+			env: this.env ? { ...process.env, ...this.env } : process.env,
+			stdio: ["pipe", "pipe", "pipe"],
+			windowsHide: true,
+		});
+
+		this.child = proc;
+
+		proc.stdout.on("data", (chunk: Buffer) => {
+			if (this.child !== proc) return;
+			this.handleStdoutChunk(chunk);
+		});
+
+		proc.stderr.on("data", (chunk: Buffer) => {
+			if (this.child !== proc) return;
+			const next = `${this.stderrTail}${chunk.toString("utf8")}`;
+			this.stderrTail = next.length > MAX_LAST_ERROR_CHARS ? next.slice(-MAX_LAST_ERROR_CHARS) : next;
+		});
+
+		proc.stdin.on("error", (err) => {
+			if (this.child !== proc) return;
+			this.rejectAllPending(new Error(`MCP stdio stdin error: ${err.message}`));
+		});
+
+		proc.once("error", (err) => {
+			if (this.child === proc) {
+				this.child = undefined;
+			}
+			this.rejectAllPending(new Error(`MCP stdio process error: ${err.message}`));
+		});
+
+		proc.once("exit", (code, sig) => {
+			if (this.child === proc) {
+				this.child = undefined;
+			}
+			const detail = sig ? `signal ${sig}` : `code ${code ?? "unknown"}`;
+			const stderrHint = this.stderrTail.trim() ? `: ${this.stderrTail.trim()}` : "";
+			this.rejectAllPending(new Error(`MCP stdio process exited (${detail})${stderrHint}`));
+		});
+
+		return proc;
+	}
+
+	private handleStdoutChunk(chunk: Buffer): void {
+		this.stdoutChunks.push(chunk);
+		this.stdoutBufferedBytes += chunk.byteLength;
+
+		if (this.stdoutBufferedBytes > this.maxResponseBytes) {
+			const proc = this.child;
+			this.stdoutChunks = [];
+			this.stdoutBufferedBytes = 0;
+			this.rejectAllPending(new Error(`MCP stdio response exceeded limit of ${this.maxResponseBytes} bytes`));
+			try {
+				proc?.kill();
+			} catch {
+				// ignore
+			}
+			return;
+		}
+
+		const combined = Buffer.concat(this.stdoutChunks);
+		let start = 0;
+		for (;;) {
+			const nl = combined.indexOf(0x0a, start);
+			if (nl === -1) break;
+			const lineBuf = combined.subarray(start, nl);
+			start = nl + 1;
+			const line = lineBuf.toString("utf8").replace(/\r$/, "").trim();
+			if (!line) continue;
+			this.dispatchStdoutLine(line);
+		}
+
+		if (start > 0) {
+			const remaining = combined.subarray(start);
+			this.stdoutChunks = remaining.byteLength > 0 ? [Buffer.from(remaining)] : [];
+			this.stdoutBufferedBytes = remaining.byteLength;
+		}
+	}
+
+	private dispatchStdoutLine(line: string): void {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			return;
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+		const msg = parsed as Partial<McpJsonRpcResponse>;
+		if (msg.jsonrpc !== "2.0" || msg.id === undefined || msg.id === null) return;
+		const pending = this.pending.get(String(msg.id));
+		if (!pending) return;
+		pending.resolve(msg as McpJsonRpcResponse);
+	}
+
+	private rejectAllPending(error: Error): void {
+		const entries = Array.from(this.pending.values());
+		for (const entry of entries) {
+			entry.reject(error);
+		}
+	}
+}
+
+export function isMcpDescriptorReadOnly(
+	serverConfig: Pick<McpServerConfig, "readOnly" | "readOnlyTools">,
+	descriptor: Pick<McpToolDescriptor, "name" | "annotations">,
+): boolean {
+	if (descriptor.annotations?.readOnlyHint === true) return true;
+	if (serverConfig.readOnly === true) return true;
+	if (serverConfig.readOnlyTools?.some((pattern) => matchesToolPattern(pattern, descriptor.name)) === true) {
+		return true;
+	}
+	return false;
+}
+
 interface ManagedMcpServer {
 	readonly config: McpServerConfig;
 	readonly transport: McpTransport;
@@ -274,9 +569,17 @@ export class McpRegistry {
 						headers: config.headers,
 						timeoutMs: config.timeoutMs,
 					})
-				: undefined);
+				: config.command
+					? new StdioMcpTransport({
+							command: config.command,
+							args: config.args,
+							env: config.env,
+							cwd: config.cwd,
+							timeoutMs: config.timeoutMs,
+						})
+					: undefined);
 		if (!transport) {
-			throw new Error(`MCP server "${config.name}" requires either "url" or "transport".`);
+			throw new Error(`MCP server "${config.name}" requires "url", "command", or "transport".`);
 		}
 		this.servers.set(config.name, {
 			config,
@@ -315,11 +618,19 @@ export class McpRegistry {
 		return out;
 	}
 
+	isToolDescriptorReadOnly(serverName: string, descriptor: Pick<McpToolDescriptor, "name" | "annotations">): boolean {
+		const entry = this.servers.get(serverName);
+		if (!entry) {
+			return descriptor.annotations?.readOnlyHint === true;
+		}
+		return isMcpDescriptorReadOnly(entry.config, descriptor);
+	}
+
 	isToolReadOnly(registeredToolName: string): boolean {
 		for (const [serverName, entry] of this.servers.entries()) {
 			for (const tool of entry.tools) {
 				if (formatMcpToolName(serverName, tool.name) === registeredToolName) {
-					return tool.annotations?.readOnlyHint === true || entry.config.readOnly === true;
+					return isMcpDescriptorReadOnly(entry.config, tool);
 				}
 			}
 		}
@@ -462,7 +773,7 @@ export class McpRegistry {
 	}
 }
 
-/** Parses `MCP_SERVERS` JSON env var (`[{ name, url, headers?, timeoutMs?, readOnly?, description? }]`). */
+/** Parses `MCP_SERVERS` JSON env var (`[{ name, url | command, args?, env?, cwd?, headers?, timeoutMs?, readOnly?, readOnlyTools?, description? }]`). */
 export function parseMcpServersEnv(raw: string | undefined): McpServerConfig[] {
 	if (!raw || raw.trim() === "") return [];
 	let parsed: unknown;
@@ -480,8 +791,13 @@ export function parseMcpServersEnv(raw: string | undefined): McpServerConfig[] {
 			throw new Error("Each MCP_SERVERS entry must be an object");
 		}
 		const rec = item as Record<string, unknown>;
-		if (typeof rec.name !== "string" || typeof rec.url !== "string") {
-			throw new Error("Each MCP_SERVERS entry requires string 'name' and 'url'");
+		if (typeof rec.name !== "string" || rec.name.trim() === "") {
+			throw new Error("Each MCP_SERVERS entry requires a non-empty string 'name'");
+		}
+		const hasUrl = typeof rec.url === "string" && rec.url.trim() !== "";
+		const hasCommand = typeof rec.command === "string" && rec.command.trim() !== "";
+		if (!hasUrl && !hasCommand) {
+			throw new Error(`MCP_SERVERS entry "${rec.name}" requires either string 'url' or string 'command'`);
 		}
 		const headers: Record<string, string> | undefined =
 			rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)
@@ -491,13 +807,36 @@ export function parseMcpServersEnv(raw: string | undefined): McpServerConfig[] {
 							.map(([k, v]) => [k, v as string]),
 					)
 				: undefined;
+		const env: Record<string, string> | undefined =
+			rec.env && typeof rec.env === "object" && !Array.isArray(rec.env)
+				? Object.fromEntries(
+						Object.entries(rec.env as Record<string, unknown>)
+							.filter(([, v]) => typeof v === "string")
+							.map(([k, v]) => [k, v as string]),
+					)
+				: undefined;
+		const args: string[] | undefined = Array.isArray(rec.args)
+			? rec.args.filter((v): v is string => typeof v === "string")
+			: undefined;
+		const readOnlyTools: string[] | undefined = Array.isArray(rec.readOnlyTools)
+			? rec.readOnlyTools
+					.filter((v): v is string => typeof v === "string")
+					.map((v) => v.trim())
+					.filter((v) => v.length > 0)
+			: undefined;
+
 		out.push({
 			name: rec.name,
-			url: validateMcpServerUrl(rec.url),
+			...(hasUrl ? { url: validateMcpServerUrl(rec.url as string) } : {}),
+			...(hasCommand ? { command: (rec.command as string).trim() } : {}),
+			...(args ? { args } : {}),
+			...(env ? { env } : {}),
+			...(typeof rec.cwd === "string" && rec.cwd.trim() !== "" ? { cwd: rec.cwd } : {}),
 			...(headers ? { headers } : {}),
 			...(typeof rec.timeoutMs === "number" && rec.timeoutMs > 0 ? { timeoutMs: rec.timeoutMs } : {}),
 			...(typeof rec.cacheTtlMs === "number" && rec.cacheTtlMs > 0 ? { cacheTtlMs: rec.cacheTtlMs } : {}),
 			...(typeof rec.readOnly === "boolean" ? { readOnly: rec.readOnly } : {}),
+			...(readOnlyTools && readOnlyTools.length > 0 ? { readOnlyTools } : {}),
 			...(typeof rec.description === "string" ? { description: rec.description } : {}),
 		});
 	}

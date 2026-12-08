@@ -1,7 +1,8 @@
-import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
+import { AgentDoc, defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { HarnessRegistryManager } from "../harness/registry.js";
+import { ConversationMetaDoc } from "../harness/app-documents.js";
 import {
 	formatMcpToolName,
 	type McpRegistry,
@@ -42,7 +43,7 @@ function buildDeferredMcpTool(
 	serverReadOnly: boolean,
 ): ToolRegistration {
 	const registeredName = formatMcpToolName(serverName, descriptor.name);
-	const isReadOnly = descriptor.annotations?.readOnlyHint === true || serverReadOnly;
+	const isReadOnly = serverReadOnly || mcpRegistry.isToolDescriptorReadOnly(serverName, descriptor);
 	const isIdempotent = descriptor.annotations?.idempotentHint === true;
 
 	return defineTool({
@@ -120,10 +121,23 @@ export function createMcpAdapterExtension(options: McpAdapterOptions): Extension
 			"List configured external MCP servers and how many tools have been discovered from each. Call mcp_discover to load a server's tools on demand.",
 		parameters: McpListServersParams,
 		replay: "safe",
-		execute: async () => {
-			const servers = mcpRegistry.listServers();
+		execute: async (_args, api, context) => {
+			const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+			const allowedSet = Array.isArray(meta?.allowedMcpServers) ? new Set(meta.allowedMcpServers) : undefined;
+			const allServers = mcpRegistry.listServers();
+			const servers = allowedSet ? allServers.filter((s) => allowedSet.has(s.name)) : allServers;
 			if (servers.length === 0) {
-				return { output: [{ type: "text", text: "No external MCP servers are configured." }] };
+				return {
+					output: [
+						{
+							type: "text",
+							text:
+								allowedSet !== undefined
+									? "No external MCP servers are permitted in this conversation."
+									: "No external MCP servers are configured.",
+						},
+					],
+				};
 			}
 			const lines = servers.map((s) => {
 				const status = s.connected ? `connected (${s.discoveredTools} tools)` : "lazy (not yet discovered)";
@@ -145,16 +159,45 @@ export function createMcpAdapterExtension(options: McpAdapterOptions): Extension
 		parameters: McpDiscoverParams,
 		replay: "safe",
 		callers: ["model"],
-		execute: async (args, _api, context) => {
+		execute: async (args, api, context) => {
+			const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+			const allowedSet = Array.isArray(meta?.allowedMcpServers) ? new Set(meta.allowedMcpServers) : undefined;
+
+			if (args.server && allowedSet && !allowedSet.has(args.server)) {
+				return {
+					isError: true,
+					output: [
+						{
+							type: "text",
+							text: `MCP server "${args.server}" is not permitted in this conversation.`,
+						},
+					],
+				};
+			}
+
 			const targets = args.server
 				? [args.server]
-				: mcpRegistry.listServers().map((s) => s.name);
+				: mcpRegistry
+						.listServers()
+						.map((s) => s.name)
+						.filter((name) => !allowedSet || allowedSet.has(name));
 
 			if (targets.length === 0) {
-				return { output: [{ type: "text", text: "No MCP servers configured to discover." }] };
+				return {
+					output: [
+						{
+							type: "text",
+							text:
+								allowedSet !== undefined
+									? "No MCP servers permitted to discover in this conversation."
+									: "No MCP servers configured to discover.",
+						},
+					],
+				};
 			}
 
 			const discoveredAll: Array<{ server: string; registeredName: string; description: string }> = [];
+			const discoveredServers: string[] = [];
 			const errors: string[] = [];
 
 			for (const serverName of targets) {
@@ -164,6 +207,7 @@ export function createMcpAdapterExtension(options: McpAdapterOptions): Extension
 						signal: context.abortSignal,
 					});
 					const registeredNames = syncMcpServerToolsToRegistry(mcpRegistry, registryManager, serverName, descriptors);
+					discoveredServers.push(serverName);
 					for (let i = 0; i < descriptors.length; i++) {
 						discoveredAll.push({
 							server: serverName,
@@ -174,6 +218,28 @@ export function createMcpAdapterExtension(options: McpAdapterOptions): Extension
 				} catch (error) {
 					errors.push(`${serverName}: ${error instanceof Error ? error.message : String(error)}`);
 				}
+			}
+
+			// If this conversation has an explicit extension selection (e.g. from a profile or enabledToolPacks),
+			// append newly discovered `mcp:<server>` extensions so its deferred tools become callable here.
+			if (discoveredServers.length > 0 && typeof api.commit === "function") {
+				await api.commit(async (tx) => {
+					const agentDoc = await tx.doc(AgentDoc, api.conversationId);
+					if (Array.isArray(agentDoc.extensions)) {
+						let changed = false;
+						const next = [...agentDoc.extensions];
+						for (const serverName of discoveredServers) {
+							const extName = `mcp:${serverName}`;
+							if (!next.includes(extName)) {
+								next.push(extName);
+								changed = true;
+							}
+						}
+						if (changed) {
+							agentDoc.extensions = next;
+						}
+					}
+				}, context);
 			}
 
 			const queryLower = args.query?.trim().toLowerCase() ?? "";

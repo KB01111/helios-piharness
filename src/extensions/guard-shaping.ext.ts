@@ -17,6 +17,10 @@ import {
 	type PermissionPolicyConfig,
 } from "../security/permission-policy.js";
 import { redactSecrets, type SecretPattern } from "../security/secret-redactor.js";
+import { DOKPLOY_READ_ONLY_TOOLS, DOKPLOY_TOOL_PERMISSIONS } from "../tools/dokploy.tools.js";
+import { GITHUB_READ_ONLY_TOOLS, GITHUB_TOOL_PERMISSIONS } from "../tools/github.tools.js";
+import { PERSONAL_READ_ONLY_TOOLS, PERSONAL_TOOL_PERMISSIONS } from "../tools/personal.tools.js";
+import { VPS_READ_ONLY_TOOLS, VPS_TOOL_PERMISSIONS } from "../tools/vps-ssh.tools.js";
 
 export const DEFAULT_TOOL_PERMISSIONS: Readonly<Record<string, string>> = {
 	memory_search: "memory:read",
@@ -33,9 +37,15 @@ export const DEFAULT_TOOL_PERMISSIONS: Readonly<Record<string, string>> = {
 	domain_request_approval: "domain:approve_request",
 	subagent_delegate: "subagent:spawn",
 	subagent_parallel: "subagent:spawn",
+	subagent_start: "subagent:spawn",
+	subagent_status: "subagent:spawn",
 	advisor_consult: "advisor:consult",
 	mcp_list_servers: "mcp:read",
 	mcp_discover: "mcp:read",
+	...PERSONAL_TOOL_PERMISSIONS,
+	...VPS_TOOL_PERMISSIONS,
+	...GITHUB_TOOL_PERMISSIONS,
+	...DOKPLOY_TOOL_PERMISSIONS,
 };
 
 /** Built-in tools guaranteed not to mutate external or memory state (permitted in read-only Plan Mode). */
@@ -53,8 +63,13 @@ export const DEFAULT_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 	"domain_lookup_record",
 	"tool_search",
 	"advisor_consult",
+	"subagent_status",
 	"mcp_list_servers",
 	"mcp_discover",
+	...PERSONAL_READ_ONLY_TOOLS,
+	...VPS_READ_ONLY_TOOLS,
+	...GITHUB_READ_ONLY_TOOLS,
+	...DOKPLOY_READ_ONLY_TOOLS,
 ]);
 
 /**
@@ -91,6 +106,8 @@ export interface GuardShapingExtensionOptions {
 	readonly readOnlyTools?: readonly string[];
 	/** Dynamic read-only predicate (e.g. for read-only MCP tools or read-only subagent profiles). */
 	readonly isReadOnlyTool?: (toolName: string, args: Readonly<Record<string, unknown>>) => boolean;
+	/** Predicate returning true when a subagent profile runs in read-only Plan Mode. */
+	readonly isReadOnlyProfile?: (profile: string) => boolean;
 }
 
 function truncateUtf8HeadTail(text: string, maxBytes: number): { head: string; tail: string } {
@@ -136,10 +153,16 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 	const maxBytes = options.maxToolOutputBytes ?? capabilities.maxToolOutputBytes ?? 6144;
 	const secretRedactionEnabled = options.secretRedactionEnabled !== false;
 
+	const isProfileReadOnly = (profile: unknown): boolean => {
+		if (typeof profile !== "string") return false;
+		if (options.isReadOnlyProfile) return options.isReadOnlyProfile(profile);
+		return profile === "researcher" || profile === "reviewer" || profile === "devops-triage";
+	};
+
 	const isReadOnlyCall = (toolName: string, args: Readonly<Record<string, unknown>>): boolean => {
 		if (readOnlySet.has(toolName)) return true;
-		if (toolName === "subagent_delegate") {
-			return args.profile === "researcher" || args.profile === "reviewer";
+		if (toolName === "subagent_delegate" || toolName === "subagent_start") {
+			return isProfileReadOnly(args.profile);
 		}
 		if (toolName === "subagent_parallel") {
 			const tasks = args.tasks;
@@ -148,8 +171,7 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 				(item) =>
 					item &&
 					typeof item === "object" &&
-					((item as Record<string, unknown>).profile === "researcher" ||
-						(item as Record<string, unknown>).profile === "reviewer"),
+					isProfileReadOnly((item as Record<string, unknown>).profile),
 			);
 		}
 		return options.isReadOnlyTool?.(toolName, args) === true;

@@ -11,8 +11,9 @@ Designed to run independently over HTTP/SSE today or embed directly into a large
 - **Durable Execution & Crash Recovery:** SQLite-backed Pi Durable `Harness` (`node:sqlite`, WAL mode, `pi_*` table prefix) with a single-writer lock guard, idempotent `requestId` submissions, `replay: "safe"` vs `replay: "unsafe"` tool semantics, and parked `{ sleep: { signals, until } }` human-approval waits that survive restarts.
 - **KV-Cache Prefix Stability:** Static system instructions + session-start frozen Core Memory and progressive-disclosure `SKILL.md` index stored in rewindable `ConversationMetaDoc`, keeping the leading system prompt byte-identical across turns.
 - **Guardrails & Output Shaping:** Closure/document-bound `TenantContext` isolation (forbidding `tenantId`/`userId` LLM tool parameters), three-tier tool permission policy (`allow` / `ask` / `deny`) with durable `beforeTool` approval parking and SQLite audit log, runtime-enforced read-only **Plan Mode** (`POST /conversations/:id/mode`), automatic tool-output secret/credential redaction (before artifacts and LLM context), and 6KB tool output capping with artifact offloading (`artifact_read`).
-- **Durable Subagents & Advisor:** Task-owned child conversations (`subagent_delegate`, `subagent_parallel`) with `researcher` / `reviewer` (read-only) and `worker` profiles, strict nesting depth caps, permission narrowing (never widening, never inheriting admin privileges), crash recovery via `SubmissionSettled` sleep parks, plus `advisor_consult` for fast second opinions.
-- **Lazy MCP Adapter & Deferred Tool Discovery:** Zero-dependency JSON-RPC 2.0 Streamable HTTP + pluggable transport MCP client (`mcp_list_servers`, `mcp_discover`) integrated with Pi Durable's native BM25 `tool_search` so external MCP tools load on demand as `deferred: true` without bloating initial prompts.
+- **Durable Subagents, Profiles & Advisor:** Task-owned child conversations (`subagent_delegate`, `subagent_parallel`) plus background durable delegation (`subagent_start`, `subagent_status` with pending-approval visibility) backed by an extensible `AgentProfileRegistry` (`personal`, `researcher`, `reviewer`, `worker`, `devops-triage`, `devops-ops`). Enforces per-profile tool-pack/MCP extension scoping, optional memory namespaces, skill-tag filtering, strict nesting depth caps, permission narrowing (never widening, never inheriting admin privileges), crash recovery via `SubmissionSettled` sleep parks, plus `advisor_consult` for fast second opinions.
+- **Personal Assistant & DevOps ToolPacks:** Built-in SQLite-backed `personal` pack (tasks, notes, reminders, daily briefing) alongside optional native `dokploy`, `github` (PR-only guard refusing direct `main`/`master` commits), and hardened `vps-ssh` (structured read-only `vps_inspect` + approval-gated `vps_exec`) packs, plus Dokploy-ready `Dockerfile` / `docker-compose.yml` and HMAC-verified `/webhooks/{github,dokploy}` auto-triage ingress.
+- **Lazy MCP Adapter & Deferred Tool Discovery:** Zero-dependency JSON-RPC 2.0 Streamable HTTP + `StdioMcpTransport` + pluggable transport MCP client (`mcp_list_servers`, `mcp_discover`) with `readOnlyTools` glob overrides, per-profile server allowlists, and Pi Durable's native BM25 `tool_search` so external MCP tools load on demand as `deferred: true` without bloating initial prompts.
 - **Context Pruning, Structured Compaction & Cached `/btw`:** KV-cache-safe pre-request stale/duplicate tool output pruning (`beforeRequest`), Plan/Artifact-aware compaction summaries (`beforeCompact`), ephemeral `/btw` side questions (`POST /conversations/:id/btw`) reusing the conversation prompt-cache prefix without mutating the transcript, and `cacheHitRatio` usage telemetry.
 - **Self-Improving Memory & Learning Loops:**
   - **Loop 1 (`capture-telemetry.ext.ts`):** Passive durable mid-term episode capture, deterministic pre-LLM friction signals, and Skill Dojo metrics.
@@ -158,7 +159,7 @@ All settings are read from environment variables (see `.env.example`). Unknown o
 | `SUBAGENT_MAX_DEPTH` / `SUBAGENT_MAX_TURNS` / `SUBAGENT_MAX_PARALLEL` / `SUBAGENT_TIMEOUT_MS` | `2` / `8` / `4` / `120000` | Nesting depth, tool rounds per child, children per `subagent_parallel` call, deadline per delegation |
 | `SUBAGENT_READONLY_MODEL` / `ADVISOR_MODEL` | _(main / fast model)_ | Optional model overrides for read-only subagents and `advisor_consult` |
 | `TOOL_SEARCH_ENABLED` | `true` | BM25 `tool_search` over `deferred: true` tools |
-| `MCP_SERVERS` | _(empty)_ | JSON array `[{ "name", "url", "headers"?, "readOnly"?, "timeoutMs"? }]`. Servers connect lazily; responses are capped at 4 MiB and redirects are refused |
+| `MCP_SERVERS` | _(empty)_ | JSON array `[{ "name", "url" \| "command", "args"?, "env"?, "headers"?, "readOnly"?, "readOnlyTools"?, "timeoutMs"? }]`. Supports Streamable HTTP and stdio; responses are capped at 4 MiB and HTTP redirects are refused |
 | `CONTEXT_PRUNE_ENABLED` / `CONTEXT_PRUNE_THRESHOLD_CHARS` / `CONTEXT_PRUNE_KEEP_RECENT_TOOLS` | `true` / `32000` / `6` | KV-cache-safe pruning of stale tool output |
 | `STRUCTURED_COMPACTION_ENABLED` | `true` | Keep plan, mode, approvals and artifact handles through compaction |
 | `MODEL_PROVIDER_MAX_RETRIES` | _(SDK default)_ | In-request SDK retries inside one model call (separate from the durable `MODEL_MAX_RETRIES`) |
@@ -216,8 +217,11 @@ Every route except `/health` and `/ready` needs a bearer token. Other tenants' r
 
 | Route | Purpose |
 | --- | --- |
-| `POST /conversations` | Create (`model`, `instructions`, `enabledToolPacks`, `maxTurns`, `mode`) |
+| `POST /conversations` | Create (`model`, `instructions`, `enabledToolPacks`, `allowedMcpServers`, `maxTurns`, `mode`, `profile`) |
+| `GET /conversations` | List accessible conversations (`?profile=&includeSubagents=&limit=`) |
+| `GET /profiles` | List registered agent/subagent profiles (`personal`, `devops-triage`, `devops-ops`, …) |
 | `GET /conversations/:id` | Conversation info and full transcript |
+| `POST /webhooks/:source` | Optional HMAC-SHA256 verified `github` / `dokploy` auto-triage ingress (when `WEBHOOK_SECRET` is set) |
 | `POST /conversations/:id/messages` | Submit (`content`, `requestId`, `whenBusy`, `wait`) |
 | `GET /conversations/:id/stream` | SSE; resume with `Last-Event-ID` or `?afterEntryId=` |
 | `POST /conversations/:id/{fork,abort,reset,compact,sleep-cycle,mode,btw}` | Lifecycle, memory (`memory:write`), plan/execute mode, side question |

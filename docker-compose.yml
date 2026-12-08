@@ -1,0 +1,83 @@
+services:
+  helios:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${PORT:-4100}:4100"
+    volumes:
+      - helios_data:/data
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4100"
+      DATA_DIR: /data
+      SKILLS_DIR: /app/skills
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Authentication: JSON map {"<token>":{"tenantId":"...","userId":"...","permissions":[...]}}
+      HELIOS_API_KEYS: ${HELIOS_API_KEYS:-}
+      # Model provider keys (set at least one for production)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      MAIN_MODEL: ${MAIN_MODEL:-}
+      FAST_MODEL: ${FAST_MODEL:-}
+      # Optional MCP servers & approval gates
+      MCP_SERVERS: ${MCP_SERVERS:-}
+      TOOL_APPROVAL_REQUIRED: ${TOOL_APPROVAL_REQUIRED:-}
+      TOOL_DENIED: ${TOOL_DENIED:-}
+      # Optional hybrid embeddings server (enable `--profile embeddings` below or point to external URL)
+      EMBEDDINGS_URL: ${EMBEDDINGS_URL:-}
+      EMBEDDINGS_API_KEY: ${EMBEDDINGS_API_KEY:-}
+      EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL:-}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4100/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # SQLite single-writer architecture: keep strictly single-replica in Dokploy / Compose.
+    deploy:
+      replicas: 1
+
+  embed-server:
+    profiles: ["embeddings"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/embeddings/main.js"]
+    volumes:
+      - helios_embed_cache:/data/embed-cache
+    environment:
+      NODE_ENV: production
+      EMBED_HOST: 0.0.0.0
+      EMBED_PORT: "18765"
+      HF_HOME: /data/embed-cache
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    ports:
+      - "${EMBED_PORT:-18765}:18765"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:18765/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  helios_data:
+  helios_embed_cache:
