@@ -10,7 +10,7 @@
 const STOPWORDS: ReadonlySet<string> = new Set([
 	"a", "about", "also", "am", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but", "by", "can",
 	"could", "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "here", "hers", "him", "his",
-	"how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "no", "nor", "not", "of", "on", "or",
+	"how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "of", "on", "or",
 	"our", "ours", "she", "should", "so", "some", "such", "than", "that", "the", "their", "theirs", "them", "then",
 	"there", "these", "they", "this", "those", "to", "too", "us", "very", "was", "we", "were", "what", "when",
 	"where", "which", "who", "whom", "whose", "why", "will", "with", "would", "you", "your", "yours",
@@ -117,12 +117,32 @@ export interface DocTermIndex {
 	readonly list: readonly string[];
 }
 
+const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+
+/** Checks whether `needle` occurs in `haystack` on token boundaries (preventing "car battery" matching "racecar battery"). */
+function includesBoundedPhrase(haystack: string, needle: string): boolean {
+	if (!needle) return false;
+	const checkStart = WORD_CHAR_RE.test(needle[0]!);
+	const checkEnd = WORD_CHAR_RE.test(needle[needle.length - 1]!);
+	let from = 0;
+	while (from <= haystack.length - needle.length) {
+		const idx = haystack.indexOf(needle, from);
+		if (idx < 0) return false;
+		const beforeOk = !checkStart || idx === 0 || !WORD_CHAR_RE.test(haystack[idx - 1]!);
+		const afterIdx = idx + needle.length;
+		const afterOk = !checkEnd || afterIdx >= haystack.length || !WORD_CHAR_RE.test(haystack[afterIdx]!);
+		if (beforeOk && afterOk) return true;
+		from = idx + 1;
+	}
+	return false;
+}
+
 /**
  * Extracts lowercased, camelCase-aware token and stem sets for boundary-accurate lexical scoring
  * (eliminating accidental mid-word substring matches such as "own" inside "known").
  */
 export function buildDocTermIndex(text: string): DocTermIndex {
-	const bounded = text.length > 4000 ? text.slice(0, 4000) : text;
+	const bounded = text.length > 16_000 ? text.slice(0, 16_000) : text;
 	const rawMatches = bounded.normalize("NFKC").match(/[\p{L}\p{N}]+/gu) ?? [];
 	const tokens = new Set<string>();
 	const stems = new Set<string>();
@@ -267,9 +287,9 @@ export function calibrateLexicalScore(input: {
 	const k0 = 2.6 + 0.7 * effectiveTokens;
 	let bm25Sat = bm25Magnitude > 0 ? bm25Magnitude / (bm25Magnitude + k0) : 0;
 
-	// Exact phrase or exact key match bonus
+	// Exact phrase (on token boundaries) or exact key match bonus
 	let exactBonus = 0;
-	if (rawQuery.length >= 3 && (haystack.includes(rawQuery) || keyLower === rawQuery)) {
+	if (rawQuery.length >= 3 && (keyLower === rawQuery || includesBoundedPhrase(haystack, rawQuery))) {
 		exactBonus = 0.16;
 	}
 
@@ -522,13 +542,13 @@ export function fuseRetrievalSignals(
 		const secondary = Math.min(lex, vec);
 		const vwShift = (opts.vectorWeight - 0.45) * 0.25;
 		const weightedLex = Math.max(0, Math.min(1, lex * (1 - vwShift)));
-		// Scale calibrated vector into [0, 0.90] up to `cal.ceiling` and (0.90, 1.00] above `cal.ceiling`
-		// so strong cosines (e.g. 0.86 vs 0.78) stay strictly ordered while `calibrateCosine(ceiling) === 1`.
+		// Scale calibrated vector into [0, 0.90] up to `cal.ceiling` and add above-ceiling headroom AFTER clamping
+		// so stronger cosines (e.g. 0.95 vs 0.90) remain strictly ordered for every supported `vectorWeight` (including 1).
 		const ceilingBonus =
 			signals.cosine! > cal.ceiling
 				? 0.1 * Math.min(1, (signals.cosine! - cal.ceiling) / Math.max(0.05, 1 - cal.ceiling))
 				: 0;
-		const weightedVec = Math.max(0, Math.min(1, (0.9 * vec + ceilingBonus) * (1 + vwShift)));
+		const weightedVec = Math.max(0, Math.min(0.95, 0.9 * vec * (1 + vwShift))) + ceilingBonus;
 		relevance = 0.9 * Math.max(weightedLex, weightedVec) + 0.24 * Math.min(weightedLex, weightedVec);
 		if (primary > 0 && relevance === 0) relevance = 0.85 * primary + 0.2 * secondary;
 	} else {

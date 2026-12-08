@@ -318,10 +318,15 @@ export interface HistoricalIntent {
 }
 
 const STRONG_HISTORICAL_RE =
-	/\b(?:previously|formerly|originally|initially|prior\s+to|used\s+to|use\s+to|in\s+the\s+past|at\s+first|before\s+(?:(?:i|we|they|you|it)\s+)?(?:switching|migrating|moving|upgrading|replacing|changing|adopting|transitioning|switched|migrated|moved|upgraded|replaced|changed|adopted|transitioned|started\s+using)|before\s+the\s+(?:migration|switch|move|change|upgrade|replacement)|(?:what|which|where|who|how)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,6}(?:did|was|were|had)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,5}before\b|(?:what|which|who)\s+(?:was|were)\s+(?:my|our|the|his|her|their)\s+(?:old|previous|original|prior|former|initial|earlier)\b|(?:old|previous|prior|former|original|earlier)\s+(?:version|choice|setup|tool|provider|system|stack|model|config|configuration)\b|(?:what|which)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,4}(?:was\s+replaced\s+by|came\s+before|did\s+[\p{L}\p{N}.'’-]+\s+replace)\b)/iu;
+	/\b(?:previously|formerly|originally|initially|prior\s+to|used\s+to|(?:did|didn['’]t)\s+(?:[\p{L}\p{N}.'’-]+\s+){1,3}use\s+to|in\s+the\s+past|at\s+first|before\s+(?:switching|migrating|moving|upgrading|replacing|changing|transitioning)\s+to\b|before\s+(?:i|we|they|you|it)\s+(?:switched|migrated|moved|upgraded|replaced|changed|adopted|transitioned|started\s+using)\b|before\s+the\s+(?:migration|switch|move|change|upgrade|replacement)\b|(?:what|which|where|who|how)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,6}(?:did|was|were|had)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,5}before\b|(?:what|which|who)\s+(?:was|were)\s+(?:my|our|the|his|her|their)\s+(?:old|previous|original|prior|former|initial|earlier)\b|(?:old|previous|prior|former|original|earlier)\s+(?:version|choice|setup|tool|provider|system|stack|model|config|configuration)\b|(?:what|which)\s+(?:[\p{L}\p{N}.'’-]+\s+){0,4}(?:was\s+replaced\s+by|came\s+before|did\s+[\p{L}\p{N}.'’-]+\s+replace)\b)/iu;
+
+const AFTER_REPLACE_WITH_RE =
+	/\b(?:before\s+(?:(?:i|we|they|you|it)\s+)?)?(?:replacing|replaced)\s+[^?!.,]{1,40}\s+with\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
+
+const BARE_BEFORE_REPLACING_RE = /\bbefore\s+(?:(?:i|we|they|you|it)\s+)?(?:replacing|replaced)\b/i;
 
 const AFTER_PIVOT_RE =
-	/\b(?:before\s+(?:(?:i|we|they|you|it)\s+)?(?:(?:switching|migrating|moving|upgrading|changing|transitioning|switched|migrated|moved|upgraded|changed|transitioned)\s+to|(?:adopting|replacing|adopted|replaced|started\s+using))?|prior\s+to|replaced\s+by)\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
+	/\b(?:before\s+(?:(?:i|we|they|you|it)\s+)?(?:(?:switching|migrating|moving|upgrading|changing|transitioning|switched|migrated|moved|upgraded|changed|transitioned)\s+to|(?:adopting|adopted|started\s+using))?|prior\s+to|replaced\s+by)\s+([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?)/i;
 
 export function detectHistoricalIntent(query: string): HistoricalIntent {
 	const bounded = query.length > MAX_TEMPORAL_CHARS ? query.slice(0, MAX_TEMPORAL_CHARS) : query;
@@ -330,9 +335,10 @@ export function detectHistoricalIntent(query: string): HistoricalIntent {
 	}
 
 	const hints: string[] = [];
-	const m = AFTER_PIVOT_RE.exec(bounded);
-	if (m && m[1]) {
-		const toks = m[1]
+	const replaceWithMatch = AFTER_REPLACE_WITH_RE.exec(bounded);
+	const pivotCapture = replaceWithMatch?.[1] ?? (BARE_BEFORE_REPLACING_RE.test(bounded) ? undefined : AFTER_PIVOT_RE.exec(bounded)?.[1]);
+	if (pivotCapture) {
+		const toks = pivotCapture
 			.toLowerCase()
 			.split(/[^a-z0-9]+/)
 			.filter((t) => t.length >= 2 && !/^(?:the|to|in|on|at|for|my|our|we|i)$/.test(t));

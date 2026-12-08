@@ -361,8 +361,18 @@ export function extractQueryEntities(
 ): ExtractedEntity[] {
 	const found = new Map<string, ExtractedEntity>();
 	for (const e of extractEntities("", query)) {
-		// Drop low-weight sentence-initial common question words from query entities unless known as strong entity
-		if (e.weight < 0.7 && (!knownCanonicalMaxWeight || (knownCanonicalMaxWeight.get(e.canonicalName) ?? 0) < 0.8)) {
+		const storedMaxW = knownCanonicalMaxWeight?.get(e.canonicalName);
+		// Drop low-weight sentence-initial common question words unless known as a strong stored entity
+		if (e.weight < 0.7 && (storedMaxW === undefined || storedMaxW < 0.8)) {
+			continue;
+		}
+		// Also filter single-word structural entities whose stored graph evidence is exclusively weak (e.g. list headings)
+		if (
+			e.type === "entity" &&
+			!e.canonicalName.includes(" ") &&
+			storedMaxW !== undefined &&
+			storedMaxW < 0.8
+		) {
 			continue;
 		}
 		found.set(e.canonicalName, e);
@@ -581,21 +591,21 @@ export function runEntityPpr(
 			// Do not double-count explicit query entities on memories that already qualified as direct seeds
 			// in lexical/vector lanes; reserve graph activation for discovery and forward 2-hop bridging.
 			const qDelta = qMass > 0 && !isDirectSeed ? damping * qMass * edge.weight * degNorm : 0;
-			const bridgeDelta =
-				externalSeedMass > 0
-					? damping * externalSeedMass * edge.weight * degNorm * (isDirectSeed ? 0.85 : 1.35)
-					: 0;
+			const targetFactor = damping * edge.weight * degNorm * (isDirectSeed ? 0.85 : 1.35);
+			const bridgeDelta = externalSeedMass > 0 ? externalSeedMass * targetFactor : 0;
 			const delta = qDelta + bridgeDelta;
 			if (delta <= 1e-6) continue;
 
 			rawScores.set(edge.memoryId, (rawScores.get(edge.memoryId) ?? 0) + delta);
 
-			if (bestExternalSeedId && bridgeDelta > 0) {
+			// Choose the best bridge seed by its individual contribution (not the aggregate across multiple seeds)
+			const bestIndividualDelta = bestExternalSeedMass > 0 ? bestExternalSeedMass * targetFactor : 0;
+			if (bestExternalSeedId && bestIndividualDelta > 0) {
 				const prev = bestBridgeByMemory.get(edge.memoryId);
-				if (!prev || bridgeDelta > prev.bridgeScore) {
+				if (!prev || bestIndividualDelta > prev.bridgeScore) {
 					bestBridgeByMemory.set(edge.memoryId, {
 						seedMemoryId: bestExternalSeedId,
-						bridgeScore: bridgeDelta,
+						bridgeScore: bestIndividualDelta,
 					});
 				}
 			}

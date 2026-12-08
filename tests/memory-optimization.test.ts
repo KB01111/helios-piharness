@@ -16,7 +16,7 @@ import {
 	type EmbeddingProvider,
 	type FastModelClient,
 } from "../src/index.js";
-import { buildBipartiteGraph, runEntityPpr } from "../src/memory/graph.js";
+import { buildBipartiteGraph, extractQueryEntities, runEntityPpr } from "../src/memory/graph.js";
 import {
 	calibrateCosine,
 	calibrateLexicalScore,
@@ -727,8 +727,18 @@ describe("Helios optimized memory architecture", () => {
 
 				// Warm caches
 				expect((await memory.search(T, U, "QueryA"))[0]?.memory.id).toBe(m.id);
-				const stampBefore = (memory as unknown as { vectorStamp(): string; graphStamp(): string }).vectorStamp();
-				const graphStampBefore = (memory as unknown as { graphStamp(): string }).graphStamp();
+				const internal = memory as unknown as {
+					vectorStamp(): string;
+					graphStamp(): string;
+					vectorCache: Map<string, unknown>;
+					graphCache: Map<string, unknown>;
+				};
+				const stampBefore = internal.vectorStamp();
+				const graphStampBefore = internal.graphStamp();
+				const vectorCacheEntryBefore = [...internal.vectorCache.values()][0];
+				const graphCacheEntryBefore = [...internal.graphCache.values()][0];
+				expect(vectorCacheEntryBefore).toBeDefined();
+				expect(graphCacheEntryBefore).toBeDefined();
 
 				// Unrelated writes (telemetry, episodes, recordAccess) must NOT invalidate memory vector/graph caches
 				await telemetry.recordToolInvocation({
@@ -752,18 +762,339 @@ describe("Helios optimized memory architecture", () => {
 					frictionSignals: [],
 					frictionScore: 0,
 				});
+				now += 5_000;
 				await memory.recordAccess(T, U, [m.id]);
 
-				expect((memory as unknown as { vectorStamp(): string }).vectorStamp()).toBe(stampBefore);
-				expect((memory as unknown as { graphStamp(): string }).graphStamp()).toBe(graphStampBefore);
+				expect(internal.vectorStamp()).toBe(stampBefore);
+				expect(internal.graphStamp()).toBe(graphStampBefore);
+
+				// Vector-only search after recordAccess must return fresh access metadata while reusing cached scope objects
+				const afterAccess = await memory.search(T, U, "QueryA");
+				expect(afterAccess[0]?.memory.id).toBe(m.id);
+				expect(afterAccess[0]?.memory.accessCount).toBe(1);
+				expect(afterAccess[0]?.memory.lastAccessedAt).toBe(now);
+				expect([...internal.vectorCache.values()][0]).toBe(vectorCacheEntryBefore);
+				expect([...internal.graphCache.values()][0]).toBe(graphCacheEntryBefore);
 
 				// Raw SQL mutation on longterm_memories MUST invalidate caches immediately
 				appDb.db.prepare("UPDATE longterm_memories SET content = 'Project Beta runs on Go.' WHERE id = ?").run(m.id);
-				expect((memory as unknown as { vectorStamp(): string }).vectorStamp()).not.toBe(stampBefore);
+				expect(internal.vectorStamp()).not.toBe(stampBefore);
 				const afterRawSql = await memory.search(T, U, "QueryA");
 				expect(afterRawSql).toHaveLength(0);
 			} finally {
 				appDb.close();
+			}
+		});
+	});
+
+	describe("8. Regression suite for PR review findings", () => {
+		it("preserves negation tokens, enforces token-bounded exact phrase bonus, keeps vectorWeight=1 monotonic above ceiling, and indexes long episodes", async () => {
+			// Negation tokens must survive query tokenization
+			const negTokens = tokenizeQuery("Do not use yarn, no global installs, nor sudo");
+			expect(negTokens).toContain("not");
+			expect(negTokens).toContain("no");
+			expect(negTokens).toContain("nor");
+
+			// Exact phrase bonus must require token boundaries ("car battery" must not get exact-phrase bonus on "racecar battery")
+			const exactPhrase = calibrateLexicalScore({
+				bm25Magnitude: 0,
+				query: "car battery",
+				queryTokens: tokenizeQuery("car battery"),
+				docKey: "notes.auto",
+				docContent: "Replaced the car battery last winter.",
+			});
+			const midWordPhrase = calibrateLexicalScore({
+				bm25Magnitude: 0,
+				query: "car battery",
+				queryTokens: tokenizeQuery("car battery"),
+				docKey: "notes.auto",
+				docContent: "Replaced the racecar battery last winter.",
+			});
+			expect(exactPhrase).toBeGreaterThan(midWordPhrase);
+
+			// Above-ceiling monotonicity must hold even when vectorWeight === 1
+			const opts = resolveRankingOptions({ vectorWeight: 1 });
+			const now = 1_700_000_000_000;
+			const mem = { confidence: 0.9, pinned: false, evidenceCount: 1, updatedAt: now };
+			const cos90 = fuseRetrievalSignals(
+				{ lexical: 0, cosine: 0.9, graph: 0, temporal: 0, cosineCalibration: { floor: 0.618, ceiling: 0.773 } },
+				mem,
+				now,
+				opts,
+			);
+			const cos95 = fuseRetrievalSignals(
+				{ lexical: 0, cosine: 0.95, graph: 0, temporal: 0, cosineCalibration: { floor: 0.618, ceiling: 0.773 } },
+				mem,
+				now,
+				opts,
+			);
+			expect(cos95).toBeGreaterThan(cos90);
+
+			// Long unconsolidated episode (> 5,000-char user message) must still match keywords in assistantSummary
+			const appDb = AppDatabase.open({ dbPath: ":memory:" });
+			try {
+				const memory = new SqliteMemoryService(appDb);
+				const ep = await memory.recordEpisode({
+					tenantId: T,
+					userId: U,
+					conversationId: "conv-long",
+					runId: "run-long",
+					userMessage: `${"Background log line detailing routine metrics. ".repeat(150)}`,
+					assistantSummary: "Resolved deployment ticket ZIRCON-9921 in staging.",
+					toolTrace: [],
+					frictionSignals: [],
+					frictionScore: 0,
+				});
+				const hits = await memory.search(T, U, "ZIRCON-9921 staging", { includeEpisodes: true });
+				expect(hits.some((h) => h.memory.id === ep.id)).toBe(true);
+			} finally {
+				appDb.close();
+			}
+		});
+
+		it("filters weak single-word stored entities in queries and selects best individual seed bridge in PPR", () => {
+			// Weak single-word heading (weight 0.58) must be filtered even when capitalized in query
+			const knownNames = new Set<string>(["bus", "clickhouse"]);
+			const knownWeights = new Map<string, number>([
+				["bus", 0.58],
+				["clickhouse", 1.0],
+			]);
+			const queryEnts = extractQueryEntities("Where does Bus store ClickHouse metrics?", knownNames, knownWeights);
+			const names = queryEnts.map((e) => e.canonicalName);
+			expect(names).not.toContain("bus");
+			expect(names).toContain("clickhouse");
+
+			// bestBridgeByMemory should pick the individually strongest seed path, not an aggregate of two weaker seeds
+			const graph = buildBipartiteGraph([
+				// Target linked to e_weak via two weaker seeds (m_s1, m_s2) AND to e_strong via one stronger seed (m_s3)
+				{ memoryId: "m_s1", entityId: "e_weak", canonicalName: "weak shared", weight: 1.0 },
+				{ memoryId: "m_s2", entityId: "e_weak", canonicalName: "weak shared", weight: 1.0 },
+				{ memoryId: "m_s3", entityId: "e_strong", canonicalName: "strong shared", weight: 1.0 },
+				{ memoryId: "m_target", entityId: "e_weak", canonicalName: "weak shared", weight: 1.0 },
+				{ memoryId: "m_target", entityId: "e_strong", canonicalName: "strong shared", weight: 1.0 },
+			]);
+			const ppr = runEntityPpr(graph, {
+				queryEntities: [],
+				seedMemories: [
+					{ memoryId: "m_s1", seedScore: 0.45 },
+					{ memoryId: "m_s2", seedScore: 0.45 },
+					{ memoryId: "m_s3", seedScore: 0.9 },
+				],
+			});
+			const bridge = ppr.bestBridgeByMemory.get("m_target");
+			expect(bridge?.seedMemoryId).toBe("m_s3");
+			expect(bridge?.bridgeScore).toBeGreaterThan(0);
+		});
+
+		it("guards historical intent against present-tense 'use to' and 'before <gerund>' and extracts replacement hints accurately", () => {
+			for (const q of [
+				"What command can I use to inspect memory?",
+				"What do I use to format TypeScript?",
+				"What should I check before upgrading Node?",
+			]) {
+				expect(detectHistoricalIntent(q).isHistorical, q).toBe(false);
+			}
+			for (const q of ["What did I use to run?", "What didn't we use to automate?"]) {
+				expect(detectHistoricalIntent(q).isHistorical, q).toBe(true);
+			}
+
+			const replacedWith = detectHistoricalIntent("What did I use before replacing npm with Bun?");
+			expect(replacedWith.isHistorical).toBe(true);
+			expect(replacedWith.excludeCurrentHintTokens).toEqual(["bun"]);
+
+			const bareReplacing = detectHistoricalIntent("What did I use before replacing npm?");
+			expect(bareReplacing.isHistorical).toBe(true);
+			expect(bareReplacing.excludeCurrentHintTokens).toEqual([]);
+		});
+
+		it("handles unembedded prefix rows in overflow paging, corrupt/zero first vector blobs, read-only legacy scopes, partial temporal-only backfills, and concurrent forget during embed", async () => {
+			// 1. Overflow pagination with an unembedded newest prefix row and maxVectorCandidates: 1
+			{
+				const appDb = AppDatabase.open({ dbPath: ":memory:" });
+				let now = 1_700_000_000_000;
+				const provider: EmbeddingProvider = {
+					model: "overflow-unembedded-v1",
+					async embed(texts) {
+						return texts.map((t) => (t.includes("TargetNeedle") || t.includes("FindNeedle") ? [1, 0, 0, 0] : [0, 1, 0, 0]));
+					},
+				};
+				try {
+					const writer = new SqliteMemoryService(appDb, { now: () => now, embeddingProvider: provider });
+					const target = (await writer.applyMemoryMutation(T, U, {
+						op: "ADD",
+						key: "k.target",
+						kind: "fact",
+						content: "TargetNeedle lives at offset 1.",
+						confidence: 0.9,
+					}))!;
+					await writer.backfillEmbeddings(T, U, { limit: 10 });
+					now += 10_000;
+					// Newer memory left unembedded sits at offset 0 (the entire maxVectorCandidates=1 prefix)
+					await writer.applyMemoryMutation(T, U, {
+						op: "ADD",
+						key: "k.newer_unembedded",
+						kind: "fact",
+						content: "Unembedded newer item.",
+						confidence: 0.9,
+					});
+
+					const reader = new SqliteMemoryService(appDb, {
+						now: () => now,
+						embeddingProvider: provider,
+						maxVectorCandidates: 1,
+						maxBackfillPerSearch: 0,
+					});
+					const hits = await reader.search(T, U, "FindNeedle", { limit: 5 });
+					expect(hits[0]?.memory.id).toBe(target.id);
+				} finally {
+					appDb.close();
+				}
+			}
+
+			// 2. Corrupt/zero first vector blob must not poison packed matrix dim for valid subsequent vectors
+			{
+				const appDb = AppDatabase.open({ dbPath: ":memory:" });
+				let now = 1_700_000_000_000;
+				const provider: EmbeddingProvider = {
+					model: "corrupt-dim-v1",
+					async embed(texts) {
+						return texts.map((t) => (t.includes("ValidSignal") || t.includes("QuerySignal") ? [1, 0, 0, 0] : [0, 1, 0, 0]));
+					},
+				};
+				try {
+					const writer = new SqliteMemoryService(appDb, { now: () => now, embeddingProvider: provider });
+					const validMem = (await writer.applyMemoryMutation(T, U, {
+						op: "ADD",
+						key: "k.valid",
+						kind: "fact",
+						content: "ValidSignal memory.",
+						confidence: 0.9,
+					}))!;
+					now += 10_000;
+					const badMem = (await writer.applyMemoryMutation(T, U, {
+						op: "ADD",
+						key: "k.bad",
+						kind: "fact",
+						content: "Corrupt zero vector memory.",
+						confidence: 0.9,
+					}))!;
+					await writer.backfillEmbeddings(T, U, { limit: 10 });
+					// Overwrite newest row's embedding with a 2-dim zero vector (keeps content_hash intact)
+					const zeroBlob = new Uint8Array(new Float32Array([0, 0]).buffer);
+					appDb.db
+						.prepare("UPDATE memory_embeddings SET dim = 2, vector = ? WHERE memory_id = ?")
+						.run(zeroBlob, badMem.id);
+
+					const reader = new SqliteMemoryService(appDb, {
+						now: () => now,
+						embeddingProvider: provider,
+						maxBackfillPerSearch: 0,
+					});
+					const hits = await reader.search(T, U, "QuerySignal", { limit: 5 });
+					expect(hits[0]?.memory.id).toBe(validMem.id);
+				} finally {
+					appDb.close();
+				}
+			}
+
+			// 3. Read-only search (maxBackfillPerSearch: 0) skips graph/temporal backfill; default mode backfills missing entities even when temporal anchors exist
+			{
+				const appDb = AppDatabase.open({ dbPath: ":memory:" });
+				try {
+					const writer = new SqliteMemoryService(appDb);
+					await writer.applyMemoryMutation(T, U, {
+						op: "ADD",
+						key: "org.project.vega",
+						kind: "fact",
+						content: "On 2024-03-15, Project Vega launched with Elena Rostova.",
+						confidence: 0.92,
+					});
+					// Wipe entity links & temporal anchors
+					appDb.db.exec("DELETE FROM memory_entity_links; DELETE FROM memory_entities; DELETE FROM memory_temporal_anchors;");
+
+					const readOnly = new SqliteMemoryService(appDb, { maxBackfillPerSearch: 0 });
+					await readOnly.search(T, U, "Project Vega 2024-03-15");
+					expect(
+						(appDb.db.prepare("SELECT COUNT(*) AS c FROM memory_entity_links").get() as { c: number }).c,
+					).toBe(0);
+					expect(
+						(appDb.db.prepare("SELECT COUNT(*) AS c FROM memory_temporal_anchors").get() as { c: number }).c,
+					).toBe(0);
+
+					// Now leave a temporal anchor present while entity links remain empty -> default search MUST still backfill entity links
+					const memRow = appDb.db.prepare("SELECT id FROM longterm_memories LIMIT 1").get() as { id: string };
+					appDb.db
+						.prepare(
+							"INSERT INTO memory_temporal_anchors (memory_id, tenant_id, user_id, label, start_ms, end_ms, precision) VALUES (?, ?, ?, ?, ?, ?, ?)",
+						)
+						.run(memRow.id, T, U, "2024-03-15", Date.UTC(2024, 2, 15), Date.UTC(2024, 2, 16) - 1, "day");
+					const defaultSvc = new SqliteMemoryService(appDb);
+					await defaultSvc.search(T, U, "Project Vega");
+					expect(
+						(appDb.db.prepare("SELECT COUNT(*) AS c FROM memory_entity_links WHERE memory_id = ?").get(memRow.id) as { c: number }).c,
+					).toBeGreaterThan(0);
+				} finally {
+					appDb.close();
+				}
+			}
+
+			// 4. Concurrent forgetMemory during async provider.embed() must not leak the deleted memory or pin a stale cache stamp
+			{
+				const appDb = AppDatabase.open({ dbPath: ":memory:" });
+				let releaseEmbed!: () => void;
+				let embedStarted!: () => void;
+				const embedStartedPromise = new Promise<void>((r) => {
+					embedStarted = r;
+				});
+				const embedGate = new Promise<void>((r) => {
+					releaseEmbed = r;
+				});
+				let calls = 0;
+				const provider: EmbeddingProvider = {
+					model: "race-test-v1",
+					async embed(texts) {
+						calls += 1;
+						// Pause on the first document-embed call so forgetMemory runs mid-flight
+						if (calls === 2) {
+							embedStarted();
+							await embedGate;
+						}
+						return texts.map((t) => (t.includes("EphemeralSecret") || t.includes("FindSecret") ? [1, 0, 0, 0] : [0, 1, 0, 0]));
+					},
+				};
+				try {
+					const memory = new SqliteMemoryService(appDb, { embeddingProvider: provider });
+					const ephemeral = (await memory.applyMemoryMutation(T, U, {
+						op: "ADD",
+						key: "k.ephemeral",
+						kind: "fact",
+						content: "EphemeralSecret token.",
+						confidence: 0.92,
+					}))!;
+					const survivor = (await memory.applyMemoryMutation(T, U, {
+						op: "ADD",
+						key: "k.survivor",
+						kind: "fact",
+						content: "Unrelated note.",
+						confidence: 0.9,
+					}))!;
+
+					const searchPromise = memory.search(T, U, "FindSecret", { limit: 5 });
+					await embedStartedPromise;
+					// Concurrently delete ephemeral while provider.embed is in flight
+					expect(await memory.forgetMemory(T, U, ephemeral.id)).toBe(true);
+					releaseEmbed();
+
+					const firstHits = await searchPromise;
+					expect(firstHits.some((h) => h.memory.id === ephemeral.id)).toBe(false);
+
+					// Subsequent search must also remain coherent (cache not pinned to a stale stamp)
+					const secondHits = await memory.search(T, U, "FindSecret", { limit: 5 });
+					expect(secondHits.some((h) => h.memory.id === ephemeral.id)).toBe(false);
+					expect(survivor.id).toBeTruthy();
+				} finally {
+					appDb.close();
+				}
 			}
 		});
 	});
