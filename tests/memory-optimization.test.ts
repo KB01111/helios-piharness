@@ -1183,6 +1183,16 @@ describe("PR #15 follow-up review regressions", () => {
 		const dotted = detectHistoricalIntent("What did I use before replacing Node.js with Deno?");
 		expect(dotted.isHistorical).toBe(true);
 		expect(dotted.excludeCurrentHintTokens).toContain("deno");
+
+		// "before … from X to Y" must hint the current state (Y), not the historical answer (X).
+		expect(detectHistoricalIntent("What did I use before transitioning from Bun to pnpm?")).toEqual({
+			isHistorical: true,
+			excludeCurrentHintTokens: ["pnpm"],
+		});
+		// Incidental past-tense wording must not turn a procedural "initially" question historical.
+		expect(detectHistoricalIntent("I was wondering, what should I do initially?").isHistorical).toBe(false);
+		expect(detectHistoricalIntent("Where was the service initially deployed?").isHistorical).toBe(true);
+		expect(detectHistoricalIntent("What should I check before switching from Jest to Vitest?").isHistorical).toBe(false);
 	});
 
 	it("isolates the exact-phrase bonus and respects supplementary-plane boundaries", () => {
