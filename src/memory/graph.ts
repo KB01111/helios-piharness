@@ -146,8 +146,10 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 	for (const sentence of sentences) {
 		const rawTokens = sentence.split(/\s+/).filter(Boolean);
 		let span: string[] = [];
+		let spanStartedAtBoundary = false;
+		let spanStartedAtHeading = false;
 
-		const flushSpan = (): void => {
+		const flushSpan = (endedAtHeading = false): void => {
 			if (span.length === 0) return;
 			// Trim leading generic words if span has >1 word (e.g. "Our shelter" or "In March" won't leak)
 			while (span.length > 0) {
@@ -167,7 +169,11 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 					break;
 				}
 			}
-			if (span.length === 0) return;
+			if (span.length === 0) {
+				spanStartedAtBoundary = false;
+				spanStartedAtHeading = false;
+				return;
+			}
 
 			const joined = span.join(" ");
 			if (span.length >= 2) {
@@ -180,20 +186,40 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 			} else {
 				const single = span[0]!;
 				const isAcronym = ACRONYM_RE.test(single);
-				addEntity(entities, single, isAcronym ? "acronym" : "entity", isAcronym ? 1.0 : 0.92);
+				// Sentence-initial / list-heading single capitalized words are often ordinary nouns ("Required", "Bus").
+				// Discount only heading-like occurrences (after a list/heading marker, or before a colon); a plain
+				// prose sentence start stays at full strength so genuine proper nouns ("Socrates") survive.
+				const isHeading = spanStartedAtBoundary && (spanStartedAtHeading || endedAtHeading);
+				const weight = isAcronym ? 1.0 : isHeading ? 0.58 : 0.92;
+				addEntity(entities, single, isAcronym ? "acronym" : "entity", weight);
 			}
 			span = [];
+			spanStartedAtBoundary = false;
+			spanStartedAtHeading = false;
 		};
 
+		let atClauseStart = true;
+		let afterMarker = false;
 		for (let i = 0; i < rawTokens.length; i++) {
 			const rawTok = rawTokens[i]!;
+			// Markdown list/heading markers or trailing colons start a fresh clause (avoid turning bullet labels into proper nouns)
+			if (/^(?:\d+[.)]|[-*•#]+)$/.test(rawTok)) {
+				flushSpan();
+				atClauseStart = true;
+				afterMarker = true;
+				continue;
+			}
+			const startedAfterMarker = afterMarker;
+			afterMarker = false;
 			const hasHardBreakAfter = /[,;:!?)\]]$/.test(rawTok);
+			const nextClauseStart = /[:!?]$/.test(rawTok);
 			let cleaned = rawTok.replace(/^[\s"'([{]+|[\s"',;:!?)\]}]+$/g, "");
 			if (cleaned.endsWith(".") && !/^(?:Dr|Mr|Mrs|Ms|Prof)\.$/i.test(cleaned)) {
 				cleaned = cleaned.replace(/\.+$/, "");
 			}
 			if (!cleaned) {
 				flushSpan();
+				atClauseStart = nextClauseStart;
 				continue;
 			}
 			const noPossessive = cleaned.replace(/['’]s$/i, "");
@@ -203,17 +229,28 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 				addEntity(entities, noPossessive, "identifier", 1.05);
 				// Also allow mixed-case brand/tech names (e.g. MobileNetV3, ClickHouse, HashiCorp, PostgreSQL) to stay in spans
 				if (/^[A-Z]/.test(noPossessive) && !noPossessive.includes("_")) {
+					if (span.length === 0) {
+						spanStartedAtBoundary = atClauseStart;
+						spanStartedAtHeading = atClauseStart && startedAfterMarker;
+					}
 					span.push(noPossessive);
-					if (hasHardBreakAfter) flushSpan();
+					atClauseStart = nextClauseStart;
+					if (hasHardBreakAfter) flushSpan(nextClauseStart);
 					continue;
 				}
 				flushSpan();
+				atClauseStart = nextClauseStart;
 				continue;
 			}
 
 			// Honorifics like "Dr." or "Mrs."
 			if (/^(?:Dr|Mr|Mrs|Ms|Prof)\.$/i.test(cleaned)) {
+				if (span.length === 0) {
+					spanStartedAtBoundary = atClauseStart;
+					spanStartedAtHeading = atClauseStart && startedAfterMarker;
+				}
 				span.push(cleaned);
+				atClauseStart = false;
 				continue;
 			}
 
@@ -228,11 +265,13 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 					const nextClean = rawTokens[i + 1]?.replace(/^[\s"'([{]+|[\s"',;:!?)\]}]+$/g, "") ?? "";
 					if (TITLE_WORD_RE.test(nextClean)) {
 						span.push(noPossessive);
+						atClauseStart = false;
 						continue;
 					}
 				} else {
 					span.push(noPossessive);
-					if (hasHardBreakAfter) flushSpan();
+					atClauseStart = nextClauseStart;
+					if (hasHardBreakAfter) flushSpan(nextClauseStart);
 					continue;
 				}
 			}
@@ -243,16 +282,24 @@ export function extractEntities(key: string, content: string): ExtractedEntity[]
 			if (isTitle || isAcronym) {
 				const low = noPossessive.toLowerCase();
 				// Sentence-initial single common word should not start an entity unless followed by another capitalized token
-				if (i === 0 && span.length === 0 && GENERIC_NON_ENTITIES.has(low)) {
+				if (atClauseStart && span.length === 0 && GENERIC_NON_ENTITIES.has(low)) {
+					atClauseStart = nextClauseStart;
 					continue;
 				}
 				if (GENERIC_NON_ENTITIES.has(low) && span.length === 0) {
+					atClauseStart = nextClauseStart;
 					continue;
 				}
+				if (span.length === 0) {
+					spanStartedAtBoundary = atClauseStart;
+					spanStartedAtHeading = atClauseStart && startedAfterMarker;
+				}
 				span.push(noPossessive);
-				if (hasHardBreakAfter) flushSpan();
+				atClauseStart = nextClauseStart;
+				if (hasHardBreakAfter) flushSpan(nextClauseStart);
 			} else {
 				flushSpan();
+				atClauseStart = nextClauseStart;
 			}
 		}
 		flushSpan();
@@ -328,9 +375,24 @@ export function extractRelations(
 export function extractQueryEntities(
 	query: string,
 	knownCanonicalEntities?: ReadonlySet<string>,
+	knownCanonicalMaxWeight?: ReadonlyMap<string, number>,
 ): ExtractedEntity[] {
 	const found = new Map<string, ExtractedEntity>();
 	for (const e of extractEntities("", query)) {
+		const storedMaxW = knownCanonicalMaxWeight?.get(e.canonicalName);
+		// Drop low-weight sentence-initial common question words unless known as a strong stored entity
+		if (e.weight < 0.7 && (storedMaxW === undefined || storedMaxW < 0.8)) {
+			continue;
+		}
+		// Also filter single-word structural entities whose stored graph evidence is exclusively weak (e.g. list headings)
+		if (
+			e.type === "entity" &&
+			!e.canonicalName.includes(" ") &&
+			storedMaxW !== undefined &&
+			storedMaxW < 0.8
+		) {
+			continue;
+		}
 		found.set(e.canonicalName, e);
 	}
 
@@ -347,6 +409,10 @@ export function extractQueryEntities(
 					.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
 				if (!candidate || candidate.length < 2 || GENERIC_NON_ENTITIES.has(candidate)) continue;
 				if (knownCanonicalEntities.has(candidate) && !found.has(candidate)) {
+					// Single-word lowercase matches only qualify when the stored entity is a genuine mid-sentence/identifier entity
+					if (span === 1 && knownCanonicalMaxWeight && (knownCanonicalMaxWeight.get(candidate) ?? 0) < 0.8) {
+						continue;
+					}
 					found.set(candidate, {
 						canonicalName: candidate,
 						displayName: candidate,
@@ -377,6 +443,8 @@ export interface BipartiteMemoryGraph {
 	readonly entityToMemories: ReadonlyMap<string, ReadonlyArray<{ readonly memoryId: string; readonly weight: number }>>;
 	readonly canonicalToEntityId: ReadonlyMap<string, string>;
 	readonly knownCanonicals: ReadonlySet<string>;
+	/** Highest observed extraction weight per canonical entity (distinguishes genuine proper nouns from sentence-initial words). */
+	readonly canonicalMaxWeight: ReadonlyMap<string, number>;
 }
 
 /** Builds an immutable bipartite Entity <-> Memory adjacency structure for fast PPR traversal. */
@@ -385,10 +453,13 @@ export function buildBipartiteGraph(edges: readonly EntityGraphEdge[]): Bipartit
 	const entityToMemories = new Map<string, Array<{ memoryId: string; weight: number }>>();
 	const canonicalToEntityId = new Map<string, string>();
 	const knownCanonicals = new Set<string>();
+	const canonicalMaxWeight = new Map<string, number>();
 
 	for (const edge of edges) {
 		canonicalToEntityId.set(edge.canonicalName, edge.entityId);
 		knownCanonicals.add(edge.canonicalName);
+		const prevW = canonicalMaxWeight.get(edge.canonicalName) ?? 0;
+		if (edge.weight > prevW) canonicalMaxWeight.set(edge.canonicalName, edge.weight);
 
 		let mList = memoryToEntities.get(edge.memoryId);
 		if (!mList) {
@@ -410,6 +481,7 @@ export function buildBipartiteGraph(edges: readonly EntityGraphEdge[]): Bipartit
 		entityToMemories,
 		canonicalToEntityId,
 		knownCanonicals,
+		canonicalMaxWeight,
 	};
 }
 
@@ -418,10 +490,17 @@ export interface PprResult {
 	readonly scores: ReadonlyMap<string, number>;
 	/** Number of distinct query entities matched directly in the graph. */
 	readonly matchedQueryEntityCount: number;
+	/**
+	 * For memories discovered via a 2-hop entity bridge from a different seed memory, maps
+	 * `targetMemoryId -> { seedMemoryId, bridgeScore }` (used for residual complementarity & bridge-aware reranking).
+	 */
+	readonly bestBridgeByMemory: ReadonlyMap<string, { readonly seedMemoryId: string; readonly bridgeScore: number }>;
 }
 
 /**
- * Runs 2-hop hub-dampened Personalized PageRank over the bipartite Entity <-> Memory graph.
+ * Runs 2-hop hub-dampened Personalized PageRank over the bipartite Entity <-> Memory graph
+ * with strict self-echo elimination (`M -> E -> M` contributes 0, preventing single-memory false positives
+ * and hop-1 self-inflation over bridged 2-hop targets).
  *
  * Seeds come from:
  *  1. Direct query entities that exist in the graph (weighted by inverse degree specificity).
@@ -442,8 +521,9 @@ export function runEntityPpr(
 	},
 ): PprResult {
 	const damping = input.damping ?? 0.72;
-	const entityMass = new Map<string, number>();
-	const directSeedIds = new Set<string>();
+	const queryEntityMass = new Map<string, number>();
+	const seedEntityContribs = new Map<string, Array<{ readonly seedMemoryId: string; readonly seedScore: number; readonly mass: number }>>();
+	const seedScoreById = new Map<string, number>();
 	let matchedQueryEntityCount = 0;
 
 	// Inverse-degree hub dampening (combines HippoRAG 1/sqrt(deg) and Mem0 1/(1 + 0.02*(deg-1)^2))
@@ -460,46 +540,98 @@ export function runEntityPpr(
 		if (!neighbors || neighbors.length === 0) continue;
 		matchedQueryEntityCount += 1;
 		const spec = hubDampen(neighbors.length);
-		entityMass.set(entityId, (entityMass.get(entityId) ?? 0) + qe.weight * spec * 1.15);
+		queryEntityMass.set(entityId, (queryEntityMass.get(entityId) ?? 0) + qe.weight * spec * 1.15);
 	}
 
 	// 2) Inject mass from top seed memories into their linked entities (enables unseen bridge discovery!)
 	for (const seed of input.seedMemories) {
 		if (seed.seedScore <= 0) continue;
-		directSeedIds.add(seed.memoryId);
+		seedScoreById.set(seed.memoryId, Math.max(seedScoreById.get(seed.memoryId) ?? 0, seed.seedScore));
 		const linked = graph.memoryToEntities.get(seed.memoryId);
 		if (!linked || linked.length === 0) continue;
 		const perEntityShare = seed.seedScore / Math.sqrt(linked.length);
 		for (const edge of linked) {
 			const deg = graph.entityToMemories.get(edge.entityId)?.length ?? 1;
-			// Prefer bridge entities (degree >= 2) while dampening ultra-generic hubs
-			const bridgeFactor = deg >= 2 ? 1.25 * hubDampen(deg) : 0.35;
-			entityMass.set(edge.entityId, (entityMass.get(edge.entityId) ?? 0) + perEntityShare * edge.weight * bridgeFactor);
+			// Only degree >= 2 entities can bridge to another memory; singletons cannot bridge anyone
+			if (deg < 2) continue;
+			const bridgeFactor = 1.25 * hubDampen(deg);
+			const contrib = perEntityShare * edge.weight * bridgeFactor;
+			if (contrib <= 1e-6) continue;
+			let list = seedEntityContribs.get(edge.entityId);
+			if (!list) {
+				list = [];
+				seedEntityContribs.set(edge.entityId, list);
+			}
+			list.push({ seedMemoryId: seed.memoryId, seedScore: seed.seedScore, mass: contrib });
 		}
 	}
 
-	if (entityMass.size === 0) {
-		return { scores: new Map(), matchedQueryEntityCount };
+	const activeEntities = new Set<string>([...queryEntityMass.keys(), ...seedEntityContribs.keys()]);
+	if (activeEntities.size === 0) {
+		return { scores: new Map(), matchedQueryEntityCount, bestBridgeByMemory: new Map() };
 	}
 
-	// 3) Propagate Entities -> Memories (Hop 1 from query entities / Hop 2 from seed memories!)
+	// 3) Propagate Entities -> Memories with strict self-echo & backward-bridge elimination
 	const rawScores = new Map<string, number>();
-	for (const [entityId, mass] of entityMass.entries()) {
-		if (mass <= 1e-6) continue;
+	const bestBridgeByMemory = new Map<string, { readonly seedMemoryId: string; readonly bridgeScore: number }>();
+
+	for (const entityId of activeEntities) {
+		const qMass = queryEntityMass.get(entityId) ?? 0;
+		const contribs = seedEntityContribs.get(entityId);
+		if (qMass <= 1e-6 && (!contribs || contribs.length === 0)) continue;
 		const neighbors = graph.entityToMemories.get(entityId);
 		if (!neighbors || neighbors.length === 0) continue;
 		const degNorm = 1 / Math.sqrt(neighbors.length);
+
 		for (const edge of neighbors) {
 			if (input.allowedMemoryIds && !input.allowedMemoryIds.has(edge.memoryId)) continue;
-			// Strongly favor newly-discovered 2-hop neighbor memories over self-echo on the original seed memory
-			const hopBonus = directSeedIds.has(edge.memoryId) ? 0.35 : 1.25;
-			const delta = damping * mass * edge.weight * degNorm * hopBonus;
+
+			const targetSeedScore = seedScoreById.get(edge.memoryId);
+			const isDirectSeed = targetSeedScore !== undefined;
+
+			// Forward-only bridging: exclude self-echo (seed === target) and backward echo from a weaker
+			// hop-2 seed back into a stronger hop-1 direct seed.
+			let externalSeedMass = 0;
+			let bestExternalSeedId: string | undefined;
+			let bestExternalSeedMass = 0;
+			if (contribs) {
+				for (const c of contribs) {
+					if (c.seedMemoryId === edge.memoryId) continue;
+					if (targetSeedScore !== undefined && c.seedScore <= targetSeedScore) continue;
+					externalSeedMass += c.mass;
+					if (c.mass > bestExternalSeedMass) {
+						bestExternalSeedMass = c.mass;
+						bestExternalSeedId = c.seedMemoryId;
+					}
+				}
+			}
+
+			// Do not double-count explicit query entities on memories that already qualified as direct seeds
+			// in lexical/vector lanes; reserve graph activation for discovery and forward 2-hop bridging.
+			const qDelta = qMass > 0 && !isDirectSeed ? damping * qMass * edge.weight * degNorm : 0;
+			const targetFactor = damping * edge.weight * degNorm * (isDirectSeed ? 0.85 : 1.35);
+			const bridgeDelta = externalSeedMass > 0 ? externalSeedMass * targetFactor : 0;
+			const delta = qDelta + bridgeDelta;
+			if (delta <= 1e-6) continue;
+
 			rawScores.set(edge.memoryId, (rawScores.get(edge.memoryId) ?? 0) + delta);
+
+			// Choose the best bridge seed by its individual contribution (not the aggregate across multiple seeds)
+			const bestIndividualDelta = bestExternalSeedMass > 0 ? bestExternalSeedMass * targetFactor : 0;
+			if (bestExternalSeedId && bestIndividualDelta > 0) {
+				const prev = bestBridgeByMemory.get(edge.memoryId);
+				if (!prev || bestIndividualDelta > prev.bridgeScore) {
+					bestBridgeByMemory.set(edge.memoryId, {
+						seedMemoryId: bestExternalSeedId,
+						bridgeScore: bestIndividualDelta,
+					});
+				}
+			}
 		}
 	}
 
 	if (rawScores.size === 0) {
-		return { scores: new Map(), matchedQueryEntityCount };
+		return { scores: new Map(), matchedQueryEntityCount, bestBridgeByMemory: new Map() };
 	}
 
 	// 4) Soft-saturate raw PPR scores into [0, 1] without single-hit inflation (1 - exp(-k * x))
@@ -511,5 +643,5 @@ export function runEntityPpr(
 		}
 	}
 
-	return { scores, matchedQueryEntityCount };
+	return { scores, matchedQueryEntityCount, bestBridgeByMemory };
 }
