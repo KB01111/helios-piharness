@@ -147,7 +147,7 @@ const DEFAULT_APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
  * Example domain tool pack demonstrating all three Pi Durable tool patterns:
  * 1. `domain_lookup_record`: `replay: "safe"` idempotent read tool
  * 2. `domain_mutate_record`: two-phase `replay: "unsafe"` side-effect tool
- * 3. `domain_request_approval`: parked `{ sleep: { signals, until } }` approval tool
+ * 3. `domain_request_approval`: parked `{ kind: "sleep", signals, until }` approval tool
  */
 export function createExampleDomainToolPack(options?: { readonly store?: DomainStore }): {
 	readonly pack: ToolPackDefinition;
@@ -229,7 +229,7 @@ export function createExampleDomainToolPack(options?: { readonly store?: DomainS
 		},
 	});
 
-	// 3. Parked human-approval tool ({ sleep: { signals, until, checkpoint } })
+	// 3. Parked human-approval tool ({ kind: "sleep", signals, until, checkpoint })
 	const approvalTool = createTenantScopedTool<typeof ApprovalParams, Record<string, string | number | boolean>, ApprovalCheckpoint>({
 		name: "domain_request_approval",
 		description:
@@ -250,7 +250,7 @@ export function createExampleDomainToolPack(options?: { readonly store?: DomainS
 					delete doc.items[String(api.taskId)];
 				}, context);
 
-				if ("expired" in state) {
+				if (state.kind === "expired") {
 					return {
 						isError: true,
 						output: [{ type: "text", text: `Approval request for "${args.action}" expired without a decision.` }],
@@ -306,15 +306,14 @@ export function createExampleDomainToolPack(options?: { readonly store?: DomainS
 			);
 
 			return {
-				sleep: {
-					checkpoint: {
-						action: args.action,
-						summary: args.summary,
-						signalKey,
-					},
-					signals: [ApprovalDecisionSignal.key(signalKey)],
-					until,
+				kind: "sleep",
+				checkpoint: {
+					action: args.action,
+					summary: args.summary,
+					signalKey,
 				},
+				signals: [ApprovalDecisionSignal.key(signalKey)],
+				until,
 			};
 		},
 		cancel: async (_args, _tenant, api, context) => {

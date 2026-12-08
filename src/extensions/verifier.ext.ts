@@ -204,6 +204,6 @@ export function createVerifierExtension(options: VerifierExtensionOptions): Exte
 	return defineExtension({
 		name: "answer-verifier",
 		tasks: [VerifyAnswerTask],
-		hooks: [hook(GenerationTask, { onYield: async () => ({ tasks: [hookTask(VerifyAnswerTask, {})] }) })],
+		hooks: [hook(GenerationTask, { onYield: async () => ({ kind: "tasks", tasks: [hookTask(VerifyAnswerTask, {})] }) })],
 	});
 }
