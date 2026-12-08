@@ -277,7 +277,7 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 								// best effort cleanup
 							}
 
-							if ("expired" in signalState) {
+							if (signalState.kind === "expired") {
 								const reason = `Approval gate for tool "${call.name}" expired without a decision.`;
 								recordAudit("ask", "expired", reason);
 								return { block: reason };

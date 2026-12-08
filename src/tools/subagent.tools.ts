@@ -42,7 +42,7 @@ import { createTenantScopedTool, defineToolPack } from "./tool-pack.js";
  * Inspired by `pi-subagents`, `pi-durable-subagents`, `@quintinshaw/pi-dynamic-workflows`,
  * `@juicesharp/rpiv-advisor`, and industry Builder-Verifier best practices:
  * - Task-owned child conversations (`subagent_delegate`, `subagent_parallel`) survive restarts
- *   without holding an in-memory process (parked via `{ sleep: { signals: [SubmissionSettled.key(...)], until } }`).
+ *   without holding an in-memory process (parked via `{ kind: "sleep", signals: [SubmissionSettled.key(...)], until }`).
  * - Durable background child conversations (`subagent_start` + `subagent_status`) outlive the parent
  *   turn for long-running or human-approval-gated operations (e.g. `devops-ops`).
  * - Strict depth cap (`maxDepth`), bounded `maxTurns`, per-profile tool packs / MCP allowlists,
@@ -415,7 +415,7 @@ async function readChildOutcome(
 			status: "pending",
 		};
 	}
-	if ("expired" in signalState) {
+	if (signalState.kind === "expired") {
 		const handle = await api.conversation(child.childId as ConversationId, context);
 		await handle?.abort(context).catch(() => undefined);
 		return {
@@ -567,11 +567,10 @@ export function createSubagentToolPack(options: SubagentToolPackOptions): ToolPa
 				if (outcome.status === "pending") {
 					if (api.now() < api.checkpoint.deadline) {
 						return {
-							sleep: {
-								checkpoint: api.checkpoint,
-								signals: [SubmissionSettled.key(child.signalKey)],
-								until: api.checkpoint.deadline,
-							},
+							kind: "sleep",
+							checkpoint: api.checkpoint,
+							signals: [SubmissionSettled.key(child.signalKey)],
+							until: api.checkpoint.deadline,
 						};
 					}
 					const handle = await api.conversation(child.childId as ConversationId, context);
@@ -659,11 +658,10 @@ export function createSubagentToolPack(options: SubagentToolPackOptions): ToolPa
 
 			const deadline = api.now() + effectiveTimeoutMs;
 			return {
-				sleep: {
-					checkpoint: { children: [childRef], deadline },
-					signals: [SubmissionSettled.key(childRef.signalKey)],
-					until: deadline,
-				},
+				kind: "sleep",
+				checkpoint: { children: [childRef], deadline },
+				signals: [SubmissionSettled.key(childRef.signalKey)],
+				until: deadline,
 			};
 		},
 		cancel: async (_args, _tenant, api, context) => {
@@ -697,11 +695,10 @@ export function createSubagentToolPack(options: SubagentToolPackOptions): ToolPa
 
 				if (pendingSignals.length > 0 && api.now() < api.checkpoint.deadline) {
 					return {
-						sleep: {
-							checkpoint: api.checkpoint,
-							signals: pendingSignals,
-							until: api.checkpoint.deadline,
-						},
+						kind: "sleep",
+						checkpoint: api.checkpoint,
+						signals: pendingSignals,
+						until: api.checkpoint.deadline,
 					};
 				}
 
@@ -796,11 +793,10 @@ export function createSubagentToolPack(options: SubagentToolPackOptions): ToolPa
 
 			const deadline = api.now() + maxEffectiveTimeout;
 			return {
-				sleep: {
-					checkpoint: { children, deadline },
-					signals: children.map((c) => SubmissionSettled.key(c.signalKey)),
-					until: deadline,
-				},
+				kind: "sleep",
+				checkpoint: { children, deadline },
+				signals: children.map((c) => SubmissionSettled.key(c.signalKey)),
+				until: deadline,
 			};
 		},
 		cancel: async (_args, _tenant, api, context) => {

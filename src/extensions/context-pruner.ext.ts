@@ -311,7 +311,7 @@ export function createContextPrunerExtension(options: ContextPrunerOptions = {})
 									sections.push(`## Open Items\n${openItems.map((item) => `- ${item}`).join("\n")}`);
 								}
 
-								return { summary: sections.join("\n\n") };
+								return { kind: "summary", summary: sections.join("\n\n") };
 							},
 						}),
 					]

@@ -77,10 +77,11 @@ async function execTool(
 	const tool = tools.find((t) => t.name === name);
 	if (!tool) throw new Error(`Tool "${name}" not found`);
 	const res = await tool.execute(args as never, api as never, MOCK_CTX);
-	if ("sleep" in res || "wait" in res) {
+	const kind = (res as { kind?: string }).kind;
+	if (kind === "sleep" || kind === "wait") {
 		throw new Error(`Unexpected park from tool "${name}"`);
 	}
-	return res;
+	return res as ToolExecutionResult;
 }
 
 function toolText(res: ToolExecutionResult): string {
