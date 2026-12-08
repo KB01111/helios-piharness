@@ -8,11 +8,12 @@
  */
 
 const STOPWORDS: ReadonlySet<string> = new Set([
-	"a", "about", "also", "am", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could", "did", "do", "does",
-	"for", "from", "had", "has", "have", "here", "how", "i", "in", "into", "is", "it", "its", "just", "me", "my",
-	"of", "on", "or", "our", "should", "than", "that", "the", "their", "them", "then", "there", "these", "they",
-	"this", "those", "to", "us", "very", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will",
-	"with", "would", "you", "your",
+	"a", "about", "also", "am", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but", "by", "can",
+	"could", "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "here", "hers", "him", "his",
+	"how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "of", "on", "or",
+	"our", "ours", "she", "should", "so", "some", "such", "than", "that", "the", "their", "theirs", "them", "then",
+	"there", "these", "they", "this", "those", "to", "too", "us", "very", "was", "we", "were", "what", "when",
+	"where", "which", "who", "whom", "whose", "why", "will", "with", "would", "you", "your", "yours",
 ]);
 
 const VOWELS = /[aeiou]/;
@@ -69,8 +70,13 @@ export function tokenizeQuery(raw: string, maxTokens = 16): string[] {
 	for (const tok of rawMatches) {
 		const lower = tok.toLowerCase();
 		expanded.push(lower);
-		for (const part of splitCamelParts(tok)) {
-			expanded.push(part);
+		// Only split lower-initial camelCase code identifiers (e.g. "maxRetryCount" -> "max", "retry", "count")
+		// in queries; do NOT split PascalCase brands/proper nouns ("TypeScript", "JavaScript", "GitHub",
+		// "CloudFront") which would triple-weight a single word and pull unrelated "Java"/"git"/"cloud" hits.
+		if (/^[a-z][a-z0-9]*[A-Z]/.test(tok)) {
+			for (const part of splitCamelParts(tok)) {
+				expanded.push(part);
+			}
 		}
 	}
 	const unique = Array.from(new Set(expanded));
@@ -105,14 +111,148 @@ export function escapeLike(text: string): string {
 	return text.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 
+export interface DocTermIndex {
+	readonly tokens: ReadonlySet<string>;
+	readonly stems: ReadonlySet<string>;
+	readonly list: readonly string[];
+}
+
+const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+
+/** Whole code point ending just before UTF-16 index `idx` (handles supplementary-plane letters). */
+function codePointBefore(text: string, idx: number): string {
+	const low = text.charCodeAt(idx - 1);
+	if (low >= 0xdc00 && low <= 0xdfff && idx >= 2) {
+		const high = text.charCodeAt(idx - 2);
+		if (high >= 0xd800 && high <= 0xdbff) return text.slice(idx - 2, idx);
+	}
+	return text[idx - 1]!;
+}
+
+function codePointAt(text: string, idx: number): string {
+	const cp = text.codePointAt(idx);
+	return cp === undefined ? "" : String.fromCodePoint(cp);
+}
+
+/** Checks whether `needle` occurs in `haystack` on token boundaries (preventing "car battery" matching "racecar battery"). */
+function includesBoundedPhrase(haystack: string, needle: string): boolean {
+	if (!needle) return false;
+	const checkStart = WORD_CHAR_RE.test(needle[0]!);
+	const checkEnd = WORD_CHAR_RE.test(needle[needle.length - 1]!);
+	let from = 0;
+	while (from <= haystack.length - needle.length) {
+		const idx = haystack.indexOf(needle, from);
+		if (idx < 0) return false;
+		const beforeOk = !checkStart || idx === 0 || !WORD_CHAR_RE.test(codePointBefore(haystack, idx));
+		const afterIdx = idx + needle.length;
+		const afterOk = !checkEnd || afterIdx >= haystack.length || !WORD_CHAR_RE.test(codePointAt(haystack, afterIdx));
+		if (beforeOk && afterOk) return true;
+		from = idx + 1;
+	}
+	return false;
+}
+
+/**
+ * Extracts lowercased, camelCase-aware token and stem sets for boundary-accurate lexical scoring
+ * (eliminating accidental mid-word substring matches such as "own" inside "known").
+ */
+export function buildDocTermIndex(text: string, maxChars = 16_000): DocTermIndex {
+	const bounded = text.length > maxChars ? text.slice(0, maxChars) : text;
+	const rawMatches = bounded.normalize("NFKC").match(/[\p{L}\p{N}]+/gu) ?? [];
+	const tokens = new Set<string>();
+	const stems = new Set<string>();
+	for (const tok of rawMatches) {
+		const lower = tok.toLowerCase();
+		tokens.add(lower);
+		stems.add(stemToken(lower));
+		for (const part of splitCamelParts(tok)) {
+			tokens.add(part);
+			stems.add(stemToken(part));
+		}
+	}
+	return { tokens, stems, list: Array.from(tokens) };
+}
+
+/**
+ * Matches a single query token against a document's token/stem index without mid-word substring false positives.
+ * Returns match quality in [0, 1]: 1.0 exact token, 0.94 exact stem (0.78 for -ly adverbial collapse),
+ * scaled prefix match for >= 3-char prefixes, or 0 for no boundary match.
+ */
+function matchTokenInIndex(token: string, variants: readonly string[], index: DocTermIndex): number {
+	if (index.tokens.has(token)) return 1.0;
+	const stem = stemToken(token);
+	if (index.stems.has(stem)) {
+		// Prevent adverbial "-ly" stem collapse (e.g. "namely" -> "name") from getting full exact-noun credit,
+		// but only when the adverbial form is the sole evidence for the stem (e.g. "names" also supplies "name").
+		if (index.tokens.has(`${stem}ly`) && !index.tokens.has(stem)) {
+			let suppliedByOther = false;
+			for (const t of index.tokens) {
+				if (t !== `${stem}ly` && stemToken(t) === stem) {
+					suppliedByOther = true;
+					break;
+				}
+			}
+			if (!suppliedByOther) return 0.72;
+		}
+		return 0.94;
+	}
+	let bestPrefix = 0;
+	for (const v of variants) {
+		if (v.length < 3) continue;
+		for (const word of index.list) {
+			if (word.length > v.length && word.startsWith(v)) {
+				const ratio = v.length / word.length;
+				const q = v.length >= 4 ? 0.82 + 0.16 * ratio : 0.62 + 0.28 * ratio;
+				if (q > bestPrefix) bestPrefix = q;
+			}
+		}
+	}
+	return bestPrefix;
+}
+
+/**
+ * Computes normalized empirical IDF multipliers in [0.45, 2.2] for query tokens from a candidate pool
+ * (plus optional total corpus size). Downweights ubiquitous speaker names / common nouns and boosts
+ * rare discriminating terms (including absent terms on unanswerable queries).
+ */
+export function computeCandidateTokenIdf(
+	queryTokens: readonly string[],
+	docIndices: readonly DocTermIndex[],
+): ReadonlyMap<string, number> | undefined {
+	const poolN = docIndices.length;
+	if (poolN < 8 || queryTokens.length < 2) return undefined;
+	const raw = new Map<string, number>();
+	let maxIdf = 0;
+	let minIdf = Number.POSITIVE_INFINITY;
+	for (const token of queryTokens) {
+		const variants = expandToken(token);
+		let df = 0;
+		for (const idx of docIndices) {
+			if (matchTokenInIndex(token, variants, idx) >= 0.65) df += 1;
+		}
+		const idf = Math.log(1 + (poolN + 1) / (df + 0.5));
+		raw.set(token, idf);
+		if (idf > maxIdf) maxIdf = idf;
+		if (idf < minIdf) minIdf = idf;
+	}
+	// Normalize around 1.0 so small/uniform pools stay near length weights while high-contrast pools separate cleanly
+	const mean = Array.from(raw.values()).reduce((a, b) => a + b, 0) / raw.size;
+	const out = new Map<string, number>();
+	for (const [tok, val] of raw.entries()) {
+		const scaled = mean > 1e-6 ? val / mean : 1;
+		out.set(tok, Math.max(0.45, Math.min(2.2, scaled)));
+	}
+	return out;
+}
+
 /**
  * Calibrated lexical relevance score in [0, 1] replacing naive per-batch max-normalization.
  *
  * Combines:
  *  - Query-length-adaptive BM25 saturation `mag / (mag + k0)` (eliminating single-hit `1.0` inflation!)
- *  - Length-weighted query-term coverage against key + content (rewarding multi-term & specific matches)
+ *  - Boundary-accurate, length- and IDF-weighted query-term coverage against key + content
  *  - Exact phrase / key substring bonus
- *  - Mild single-hit dampener when a long query (>= 3 tokens) only hits 1 weak term
+ *  - Dampening for incidental single-token overlap on multi-word queries
  */
 export function calibrateLexicalScore(input: {
 	readonly bm25Magnitude: number;
@@ -120,8 +260,12 @@ export function calibrateLexicalScore(input: {
 	readonly queryTokens: readonly string[];
 	readonly docKey: string;
 	readonly docContent: string;
+	/** Optional pre-built token index for `docKey + " " + docContent` to avoid re-tokenizing. */
+	readonly docIndex?: DocTermIndex;
+	/** Optional per-token IDF multipliers from `computeCandidateTokenIdf`. */
+	readonly tokenWeights?: ReadonlyMap<string, number>;
 }): number {
-	const { bm25Magnitude, query, queryTokens, docKey, docContent } = input;
+	const { bm25Magnitude, query, queryTokens, docKey, docContent, tokenWeights } = input;
 	const haystack = `${docKey} ${docContent}`.normalize("NFKC").toLowerCase();
 	const rawQuery = query.trim().normalize("NFKC").toLowerCase();
 
@@ -131,28 +275,28 @@ export function calibrateLexicalScore(input: {
 	}
 
 	const keyLower = docKey.normalize("NFKC").toLowerCase();
+	const docIndex = input.docIndex ?? buildDocTermIndex(`${docKey} ${docContent}`);
+	const keyIndex = buildDocTermIndex(docKey);
+
 	let matchedWeight = 0;
 	let totalWeight = 0;
 	let matchedCount = 0;
 	let keyMatchedWeight = 0;
 
 	for (const token of queryTokens) {
-		const w = Math.min(2.2, Math.max(0.65, token.length / 4));
+		const baseW = Math.min(2.2, Math.max(0.65, token.length / 4));
+		const idfW = tokenWeights?.get(token) ?? 1;
+		const w = baseW * idfW;
 		totalWeight += w;
 		const variants = expandToken(token);
-		let inDoc = false;
-		let inKey = false;
-		for (const v of variants) {
-			if (v.length === 0) continue;
-			if (!inDoc && haystack.includes(v)) inDoc = true;
-			if (!inKey && keyLower.includes(v)) inKey = true;
-		}
-		if (inDoc) {
-			matchedWeight += w;
+		const docMatch = matchTokenInIndex(token, variants, docIndex);
+		const keyMatch = matchTokenInIndex(token, variants, keyIndex);
+		if (docMatch > 0) {
+			matchedWeight += w * docMatch;
 			matchedCount += 1;
 		}
-		if (inKey) {
-			keyMatchedWeight += w;
+		if (keyMatch > 0) {
+			keyMatchedWeight += w * keyMatch;
 		}
 	}
 
@@ -166,22 +310,26 @@ export function calibrateLexicalScore(input: {
 	const k0 = 2.6 + 0.7 * effectiveTokens;
 	let bm25Sat = bm25Magnitude > 0 ? bm25Magnitude / (bm25Magnitude + k0) : 0;
 
-	// Exact phrase or exact key match bonus
+	// Exact phrase (on token boundaries) or exact key match bonus
 	let exactBonus = 0;
-	if (rawQuery.length >= 3 && (haystack.includes(rawQuery) || keyLower === rawQuery)) {
+	if (rawQuery.length >= 3 && (keyLower === rawQuery || includesBoundedPhrase(haystack, rawQuery))) {
 		exactBonus = 0.16;
 	}
 
 	// Cap BM25 saturation on incidental single-token overlap in multi-word queries
-	// (prevents a 3x-weighted key hit on one generic word like "model" or "policy" from overpowering semantics)
-	if (queryTokens.length >= 3 && matchedCount <= 1 && exactBonus === 0) {
+	// (prevents a 3x-weighted key hit or common-word hit from overpowering missing discriminating terms)
+	const weakSingleHit =
+		exactBonus === 0 &&
+		matchedCount <= 1 &&
+		(queryTokens.length >= 3 || (queryTokens.length === 2 && coverage < 0.35));
+	if (weakSingleHit) {
 		bm25Sat = Math.min(bm25Sat, coverage * 1.25);
 	}
 
 	let score = 0.48 * bm25Sat + 0.52 * coverage + keyBonus + exactBonus;
 
-	// Dampen incidental single-token overlap on multi-word queries (e.g. "own" matching "owned")
-	if (queryTokens.length >= 3 && matchedCount <= 1 && exactBonus === 0) {
+	// Dampen incidental single-token overlap on multi-word queries
+	if (weakSingleHit) {
 		score *= 0.55;
 	} else if (queryTokens.length >= 5 && coverage < 0.28 && exactBonus === 0) {
 		score *= 0.68;
@@ -343,7 +491,9 @@ export function calibrateCosine(cosine: number, floor = 0.24, ceiling = 0.74): n
 	if (!Number.isFinite(cosine) || cosine <= floor) return 0;
 	const span = ceiling > floor ? ceiling - floor : 0.5;
 	const norm = Math.min(1, (cosine - floor) / span);
-	return Math.pow(norm, 0.55);
+	// Smoothstep suppresses near-floor noise (floor is unrelated p95) while preserving strong paraphrases.
+	const smooth = norm * norm * (3 - 2 * norm);
+	return 0.12 * norm + 0.88 * smooth;
 }
 
 /** Default cosine calibration (small sentence-transformers such as all-MiniLM-L6-v2). */
@@ -407,14 +557,24 @@ export function fuseRetrievalSignals(
 	const temporal = Math.max(0, Math.min(1, signals.temporal));
 
 	// 1. Dominant-lane + dual-agreement synergy between lexical & calibrated semantic vector
+	// Keep `relevance` un-compressed until the final `softCap` so adding positive graph/temporal
+	// evidence is strictly monotonic and never contracts a >0.85 score below a zero-graph candidate.
 	let relevance: number;
 	if (hasVector) {
 		const primary = Math.max(lex, vec);
 		const secondary = Math.min(lex, vec);
 		const vwShift = (opts.vectorWeight - 0.45) * 0.25;
 		const weightedLex = Math.max(0, Math.min(1, lex * (1 - vwShift)));
-		const weightedVec = Math.max(0, Math.min(1, vec * (1 + vwShift)));
-		relevance = softCap(0.9 * Math.max(weightedLex, weightedVec) + 0.24 * Math.min(weightedLex, weightedVec));
+		// Add above-ceiling headroom AFTER the curve so stronger cosines (e.g. 0.95 vs 0.90) remain strictly
+		// ordered for every supported `vectorWeight` (including 1).
+		const ceilingBonus =
+			signals.cosine! > cal.ceiling
+				? 0.1 * Math.min(1, (signals.cosine! - cal.ceiling) / Math.max(0.05, 1 - cal.ceiling))
+				: 0;
+		// Soft-cap instead of hard-clamping at 1: the curve stays strictly increasing, so sub-ceiling cosines
+		// with different calibrated relevance can never collapse into a tie; `vec` is already scaled once.
+		const weightedVec = softCap(Math.max(0, vec * (1 + vwShift))) + ceilingBonus;
+		relevance = 0.9 * Math.max(weightedLex, weightedVec) + 0.24 * Math.min(weightedLex, weightedVec);
 		if (primary > 0 && relevance === 0) relevance = 0.85 * primary + 0.2 * secondary;
 	} else {
 		relevance = lex;
@@ -423,13 +583,13 @@ export function fuseRetrievalSignals(
 	// 2. Entity-graph multi-hop PPR lane (additive residual so bridged 2-hop targets surface beside/above hop-1!)
 	if (graph > 0) {
 		const graphGain = hasVector ? 0.6 : 0.62;
-		// Noisy-OR: graph evidence fills the gap left by direct evidence instead of re-boosting what already matched.
-		relevance = softCap(relevance + graphGain * graph * (1 - relevance));
+		// Noisy-OR gap using softCap(relevance) is always > 0, so positive graph evidence strictly increases relevance.
+		relevance += graphGain * graph * (1 - softCap(relevance));
 	}
 
 	// 3. Temporal anchor alignment (tightness-ranked boost; mild dampen on explicit off-year conflict)
 	if (temporal > 0) {
-		relevance = softCap(relevance + 0.34 * temporal * (1 - 0.3 * relevance));
+		relevance += 0.34 * temporal * (1 - 0.3 * Math.min(1, relevance));
 	} else if (signals.temporalConflict && relevance > 0) {
 		relevance *= 0.74;
 	}

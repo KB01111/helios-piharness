@@ -339,6 +339,58 @@ const MIGRATIONS: readonly Migration[] = [
 			CREATE INDEX IF NOT EXISTS idx_midterm_unconsolidated ON midterm_episodes (consolidated, tenant_id, user_id);
 		`,
 	},
+	{
+		version: 6,
+		name: "personal_assistant_tables",
+		sql: `
+			CREATE TABLE IF NOT EXISTS personal_tasks (
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				user_id TEXT NOT NULL,
+				title TEXT NOT NULL,
+				notes TEXT,
+				status TEXT NOT NULL DEFAULT 'open',
+				priority TEXT NOT NULL DEFAULT 'medium',
+				due_at INTEGER,
+				tags_json TEXT NOT NULL DEFAULT '[]',
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_personal_tasks_scope
+				ON personal_tasks (tenant_id, user_id, status, due_at);
+
+			CREATE TABLE IF NOT EXISTS personal_notes (
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				user_id TEXT NOT NULL,
+				title TEXT NOT NULL,
+				body TEXT NOT NULL,
+				tags_json TEXT NOT NULL DEFAULT '[]',
+				pinned INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_personal_notes_scope
+				ON personal_notes (tenant_id, user_id, pinned, updated_at);
+
+			CREATE TABLE IF NOT EXISTS personal_reminders (
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				user_id TEXT NOT NULL,
+				message TEXT NOT NULL,
+				due_at INTEGER NOT NULL,
+				recurrence TEXT,
+				status TEXT NOT NULL DEFAULT 'pending',
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_personal_reminders_scope
+				ON personal_reminders (tenant_id, user_id, status, due_at);
+		`,
+	},
 ];
 
 /**

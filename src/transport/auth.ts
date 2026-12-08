@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { DEFAULT_PERMISSIONS, type TenantContext } from "../contracts/tenant-context.js";
+import { BASELINE_PERMISSIONS, DEFAULT_PERMISSIONS, type TenantContext } from "../contracts/tenant-context.js";
 import { createLogger, type Logger } from "../logger.js";
 
 /**
@@ -45,7 +45,7 @@ export function bearerTokenAuth(keys: Readonly<Record<string, ApiKeyEntry>>): Au
 		const tenant: TenantContext = {
 			tenantId: entry.tenantId,
 			userId: entry.userId,
-			permissions: [...(entry.permissions ?? DEFAULT_PERMISSIONS)],
+			permissions: [...(entry.permissions ?? BASELINE_PERMISSIONS)],
 			...(nonEmptyString(entry.workspaceId) ? { workspaceId: entry.workspaceId } : {}),
 		};
 		return { digest: sha256(token), tenant };

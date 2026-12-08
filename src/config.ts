@@ -190,6 +190,50 @@ export interface AppConfig {
 	readonly fileSearchWorkspaceRoot: string | undefined;
 	/** FILE_SEARCH_DEFERRED: register `file-search` tools as `deferred: true` for BM25 `tool_search` discovery (default false). */
 	readonly fileSearchDeferred: boolean;
+	// ── Personal Assistant & DevOps ToolPacks ──
+	/** PERSONAL_TOOLS_ENABLED: register the SQLite-backed `personal` ToolPack (tasks, notes, reminders, daily briefing). Default true. */
+	readonly personalToolsEnabled: boolean;
+	/** DEVOPS_MODEL: optional specialized model override for `devops-triage` and `devops-ops` profiles. */
+	readonly devopsModel: ModelSpec | undefined;
+	/** DEVOPS_AUTO_APPROVAL_POLICY: automatically require human approval (`ask`) for mutating DevOps tools and deny destructive Dokploy deletes (default true). */
+	readonly devopsAutoApprovalPolicy: boolean;
+	/** DOKPLOY_URL: Dokploy API base URL (e.g. `https://dokploy.example.com/api`). Unset = native `dokploy` pack disabled. */
+	readonly dokployUrl: string | undefined;
+	/** DOKPLOY_API_KEY: Dokploy API key (`x-api-key`). Never logged. */
+	readonly dokployApiKey: string | undefined;
+	/** DOKPLOY_TIMEOUT_MS: per-request Dokploy API timeout in ms (default 30000). */
+	readonly dokployTimeoutMs: number;
+	/** GITHUB_TOKEN: GitHub PAT / App token for the native `github` ToolPack. Never logged. */
+	readonly githubToken: string | undefined;
+	/** GITHUB_API_URL: optional GitHub REST API base URL (default `https://api.github.com`). */
+	readonly githubApiUrl: string | undefined;
+	/** GITHUB_DEFAULT_OWNER: default repository owner when omitted by tool calls. */
+	readonly githubDefaultOwner: string | undefined;
+	/** GITHUB_ALLOWED_REPOS: optional comma-separated allowlist of `owner/repo` slugs. */
+	readonly githubAllowedRepos: readonly string[];
+	/** VPS_SSH_HOST: Linux VPS hostname or IP for the native `vps-ssh` ToolPack. Unset = disabled. */
+	readonly vpsSshHost: string | undefined;
+	/** VPS_SSH_USER: SSH username (optional). */
+	readonly vpsSshUser: string | undefined;
+	/** VPS_SSH_PORT: SSH port (optional). */
+	readonly vpsSshPort: number | undefined;
+	/** VPS_SSH_KEY_PATH: SSH private key path (`-i`). Never logged. */
+	readonly vpsSshKeyPath: string | undefined;
+	/** VPS_SSH_KNOWN_HOSTS_PATH: optional `UserKnownHostsFile` path. */
+	readonly vpsSshKnownHostsPath: string | undefined;
+	/** VPS_SSH_STRICT_HOST_KEY_CHECKING: `"yes" | "accept-new" | "no"` (default `"accept-new"`). */
+	readonly vpsSshStrictHostKeyChecking: "yes" | "accept-new" | "no";
+	/** VPS_SSH_TIMEOUT_MS: per-command SSH timeout in ms (default 30000). */
+	readonly vpsSshTimeoutMs: number;
+	// ── Inbound DevOps Webhooks (GitHub / Dokploy) ──
+	/** WEBHOOK_SECRET: HMAC-SHA256 shared secret enabling `POST /webhooks/:source`. Unset = disabled. */
+	readonly webhookSecret: string | undefined;
+	/** WEBHOOK_TENANT_ID: tenant assigned to webhook-triggered triage conversations (default `"default"`). */
+	readonly webhookTenantId: string;
+	/** WEBHOOK_USER_ID: user assigned to webhook-triggered triage conversations (default `"devops-webhook"`). */
+	readonly webhookUserId: string;
+	/** WEBHOOK_PROFILE: profile spawned for webhook-triggered triage conversations (default `"devops-triage"`). */
+	readonly webhookProfile: string;
 }
 
 export function parseModelSpec(raw: string, fallback: ModelSpec): ModelSpec {
@@ -319,7 +363,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		subagentMaxDepth: parsePositiveInt(env.SUBAGENT_MAX_DEPTH, 2),
 		subagentMaxTurns: parsePositiveInt(env.SUBAGENT_MAX_TURNS, 8),
 		subagentMaxParallel: parsePositiveInt(env.SUBAGENT_MAX_PARALLEL, 4),
-		subagentTimeoutMs: parsePositiveInt(env.SUBAGENT_TIMEOUT_MS, 120_000),
+		subagentTimeoutMs: parseTimerInt(env.SUBAGENT_TIMEOUT_MS, 120_000),
 		subagentReadOnlyModel: env.SUBAGENT_READONLY_MODEL?.trim()
 			? parseModelSpec(env.SUBAGENT_READONLY_MODEL, defaultMain)
 			: undefined,
@@ -345,7 +389,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		embeddingsModel: env.EMBEDDINGS_MODEL?.trim() || undefined,
 		embeddingsDimensions:
 			env.EMBEDDINGS_DIMENSIONS?.trim() ? parsePositiveInt(env.EMBEDDINGS_DIMENSIONS, 0) || undefined : undefined,
-		embeddingsTimeoutMs: parsePositiveInt(env.EMBEDDINGS_TIMEOUT_MS, 15_000),
+		embeddingsTimeoutMs: parseTimerInt(env.EMBEDDINGS_TIMEOUT_MS, 15_000),
 		embeddingsRequired: parseBoolean(env.EMBEDDINGS_REQUIRED, false),
 		rerankEnabled: parseBoolean(env.RERANK_ENABLED, true),
 		rerankUrl: env.RERANK_URL?.trim() || undefined,
@@ -362,7 +406,36 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 			? path.resolve(env.FILE_SEARCH_WORKSPACE_ROOT.trim())
 			: undefined,
 		fileSearchDeferred: parseBoolean(env.FILE_SEARCH_DEFERRED, false),
+		personalToolsEnabled: parseBoolean(env.PERSONAL_TOOLS_ENABLED, true),
+		devopsModel: env.DEVOPS_MODEL?.trim() ? parseModelSpec(env.DEVOPS_MODEL, defaultMain) : undefined,
+		devopsAutoApprovalPolicy: parseBoolean(env.DEVOPS_AUTO_APPROVAL_POLICY, true),
+		dokployUrl: env.DOKPLOY_URL?.trim() || undefined,
+		dokployApiKey: env.DOKPLOY_API_KEY?.trim() || undefined,
+		dokployTimeoutMs: parseTimerInt(env.DOKPLOY_TIMEOUT_MS, 30_000),
+		githubToken: env.GITHUB_TOKEN?.trim() || undefined,
+		githubApiUrl: env.GITHUB_API_URL?.trim() || undefined,
+		githubDefaultOwner: env.GITHUB_DEFAULT_OWNER?.trim() || undefined,
+		githubAllowedRepos: parseStringList(env.GITHUB_ALLOWED_REPOS),
+		vpsSshHost: env.VPS_SSH_HOST?.trim() || undefined,
+		vpsSshUser: env.VPS_SSH_USER?.trim() || undefined,
+		vpsSshPort: env.VPS_SSH_PORT?.trim() ? parsePositiveInt(env.VPS_SSH_PORT, 22) : undefined,
+		vpsSshKeyPath: env.VPS_SSH_KEY_PATH?.trim() || undefined,
+		vpsSshKnownHostsPath: env.VPS_SSH_KNOWN_HOSTS_PATH?.trim() || undefined,
+		vpsSshStrictHostKeyChecking: parseStrictHostKeyChecking(env.VPS_SSH_STRICT_HOST_KEY_CHECKING),
+		vpsSshTimeoutMs: parseTimerInt(env.VPS_SSH_TIMEOUT_MS, 30_000),
+		webhookSecret: env.WEBHOOK_SECRET?.trim() || undefined,
+		webhookTenantId: env.WEBHOOK_TENANT_ID?.trim() || "default",
+		webhookUserId: env.WEBHOOK_USER_ID?.trim() || "devops-webhook",
+		webhookProfile: env.WEBHOOK_PROFILE?.trim() || "devops-triage",
 	};
+}
+
+function parseStrictHostKeyChecking(raw: string | undefined): "yes" | "accept-new" | "no" {
+	const normalized = raw?.trim().toLowerCase();
+	if (normalized === "yes" || normalized === "accept-new" || normalized === "no") {
+		return normalized;
+	}
+	return "accept-new";
 }
 
 function parseXerjScopeMode(raw: string | undefined): XerjScopeMode {

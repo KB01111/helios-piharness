@@ -17,6 +17,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { AppCapabilities } from "../contracts/app-capabilities.js";
 import type {
+	AgentProfileSummary,
 	ConversationInfo,
 	ConversationMode,
 	CreateConversationInput,
@@ -54,6 +55,8 @@ import { clientSafeDetail, clientSafeReason } from "../runtime/client-safe.js";
 import type { HostRuntime } from "../runtime/host-runtime.js";
 import { entryToView, usageToView, watchConversationEvents } from "../runtime/stream-adapter.js";
 import type { PermissionAuditEntry, PermissionAuditStore } from "../security/permission-policy.js";
+import { narrowSubagentPermissions } from "../tools/subagent.tools.js";
+import { type AgentProfileRegistry, resolveProfileMemoryUserId } from "./agent-profiles.js";
 import {
 	ConversationMetaDoc,
 	ConversationModeDoc,
@@ -89,6 +92,7 @@ export interface ConversationServiceOptions {
 	readonly budgetStore?: BudgetStore;
 	readonly mcpRegistry?: McpRegistry;
 	readonly permissionAuditStore?: PermissionAuditStore;
+	readonly profileRegistry?: AgentProfileRegistry;
 	readonly sleepCycleTask: Task<SleepCycleInput, SleepCycleCheckpoint, SleepCycleResult, object>;
 	readonly signals?: ReadonlyArray<SignalToken<unknown>>;
 	readonly now?: () => number;
@@ -112,6 +116,7 @@ export class ConversationService implements HarnessPort {
 	private readonly budgetStore?: BudgetStore;
 	private readonly mcpRegistry?: McpRegistry;
 	private readonly permissionAuditStore?: PermissionAuditStore;
+	private readonly profileRegistry?: AgentProfileRegistry;
 	private readonly sleepCycleTask: Task<SleepCycleInput, SleepCycleCheckpoint, SleepCycleResult, object>;
 	private readonly signalMap = new Map<string, SignalToken<unknown>>();
 	private readonly now: () => number;
@@ -133,6 +138,7 @@ export class ConversationService implements HarnessPort {
 		this.budgetStore = options.budgetStore;
 		this.mcpRegistry = options.mcpRegistry;
 		this.permissionAuditStore = options.permissionAuditStore;
+		this.profileRegistry = options.profileRegistry;
 		this.sleepCycleTask = options.sleepCycleTask;
 		this.now = options.now ?? (() => Date.now());
 		this.onClose = options.onClose;
@@ -152,34 +158,77 @@ export class ConversationService implements HarnessPort {
 		validateTenantContext(input.tenant);
 		const createdAt = this.now();
 
+		const profile = input.profile ? this.profileRegistry?.get(input.profile) : undefined;
+		if (input.profile && !profile) {
+			throw new ValidationError(`Unknown agent profile "${input.profile}"`);
+		}
+
+		// Profile permissions only ever narrow the caller's permissions; never widen, never grant admin:*
+		const effectiveTenant: TenantContext =
+			profile && profile.permissions !== undefined
+				? {
+						...input.tenant,
+						permissions: narrowSubagentPermissions(input.tenant, profile.name, true, profile),
+					}
+				: input.tenant;
+
+		const memoryUserId = profile?.memoryNamespace
+			? resolveProfileMemoryUserId(effectiveTenant.userId, profile)
+			: null;
+
 		// Freeze session-start Core Memory and enabled SKILL.md index atomically into ConversationMetaDoc
-		const coreMemories = await this.capabilities.memory.getCoreMemory(input.tenant.tenantId, input.tenant.userId);
+		const coreMemories = await this.capabilities.memory.getCoreMemory(
+			effectiveTenant.tenantId,
+			memoryUserId ?? effectiveTenant.userId,
+		);
 		const frozenCoreMemory = formatFrozenCoreMemory(coreMemories);
 
-		const disabledSkills = await this.capabilities.telemetry.listDisabledSkills(input.tenant.tenantId);
-		const skillsCatalog = loadSkillCatalog(this.capabilities.skillsDir, disabledSkills);
+		const disabledSkills = await this.capabilities.telemetry.listDisabledSkills(effectiveTenant.tenantId);
+		let skillsCatalog = loadSkillCatalog(this.capabilities.skillsDir, disabledSkills);
+		if (profile?.skillTags && profile.skillTags.length > 0) {
+			const wantedTags = new Set(profile.skillTags.map((t) => t.toLowerCase()));
+			skillsCatalog = skillsCatalog.filter((skill) =>
+				skill.tags.some((tag) => wantedTags.has(tag.toLowerCase())),
+			);
+		}
 		const frozenSkillsIndex = formatFrozenSkillsIndex(skillsCatalog);
 
-		const selectedExtensions = this.registryManager.resolveConversationExtensionSelection(input.enabledToolPacks);
-		const enabledToolPacks = input.enabledToolPacks
-			? [...input.enabledToolPacks]
+		const requestedPacks = input.enabledToolPacks ?? profile?.allowedToolPacks;
+		const allowedMcpServers =
+			input.allowedMcpServers !== undefined
+				? [...input.allowedMcpServers]
+				: profile?.allowedMcpServers !== undefined
+					? [...profile.allowedMcpServers]
+					: null;
+
+		const selectedExtensions = this.registryManager.resolveConversationExtensionSelection(
+			requestedPacks,
+			allowedMcpServers,
+		);
+		const enabledToolPacks = requestedPacks
+			? [...requestedPacks]
 			: this.registryManager.getEnabledPackNames();
 
-		const model = input.model ?? this.defaultModel;
-		const initialMode: ConversationMode = input.mode ?? "execute";
+		const model = input.model ?? profile?.model ?? this.defaultModel;
+		const initialMode: ConversationMode = input.mode ?? profile?.mode ?? "execute";
+		const effectiveInstructions =
+			input.instructions !== undefined && profile?.instructions
+				? `${profile.instructions}\n\n${input.instructions}`
+				: (input.instructions ?? profile?.instructions);
+		const effectiveMaxTurns = input.maxTurns ?? profile?.maxTurns;
 
 		const conversation = await this.harness.createConversation(
 			{
 				ownership: { kind: "ownerless" },
 				agent: {
 					model: { provider: model.provider, modelId: model.modelId },
-					...(input.instructions !== undefined ? { instructions: input.instructions } : {}),
+					...(effectiveInstructions !== undefined ? { instructions: effectiveInstructions } : {}),
 					...(selectedExtensions !== undefined ? { extensions: selectedExtensions } : {}),
-					...(input.maxTurns !== undefined ? { maxTurns: input.maxTurns } : {}),
+					...(effectiveMaxTurns !== undefined ? { maxTurns: effectiveMaxTurns } : {}),
 				},
 				init: async (tx, conversationId) => {
 					const doc = await tx.doc(ConversationMetaDoc, conversationId);
-					doc.tenant = serializeTenantForDoc(input.tenant);
+					doc.tenant = serializeTenantForDoc(effectiveTenant);
 					doc.createdAt = createdAt;
 					doc.frozenCoreMemory = frozenCoreMemory;
 					doc.frozenCoreMemoryAt = createdAt;
@@ -187,6 +236,9 @@ export class ConversationService implements HarnessPort {
 					doc.enabledToolPacks = [...enabledToolPacks];
 					doc.subagentDepth = 0;
 					doc.parentConversationId = null;
+					doc.profile = profile?.name ?? null;
+					doc.allowedMcpServers = allowedMcpServers;
+					doc.memoryUserId = memoryUserId;
 
 					if (initialMode !== "execute") {
 						const modeDoc = await tx.doc(ConversationModeDoc, conversationId);
@@ -200,10 +252,11 @@ export class ConversationService implements HarnessPort {
 
 		return {
 			conversationId: String(conversation.id),
-			tenant: input.tenant,
+			tenant: effectiveTenant,
 			createdAt,
 			enabledToolPacks,
 			mode: initialMode,
+			...(profile ? { profile: profile.name } : {}),
 		};
 	}
 
@@ -227,7 +280,76 @@ export class ConversationService implements HarnessPort {
 			...(meta.forkedFrom ? { forkedFrom: { ...meta.forkedFrom } } : {}),
 			enabledToolPacks: [...meta.enabledToolPacks],
 			mode: modeDoc?.mode ?? "execute",
+			...(meta.profile ? { profile: meta.profile } : {}),
+			...(meta.parentConversationId ? { parentConversationId: meta.parentConversationId } : {}),
 		};
+	}
+
+	async listConversations(options?: {
+		readonly tenant?: TenantContext;
+		readonly tenantId?: string;
+		readonly profile?: string;
+		readonly includeSubagents?: boolean;
+		readonly limit?: number;
+	}): Promise<readonly ConversationInfo[]> {
+		const caller = options?.tenant;
+		const tenantId = caller?.tenantId ?? options?.tenantId;
+		const limit = Math.max(1, Math.min(500, options?.limit ?? 100));
+		const includeSubagents = options?.includeSubagents === true;
+		const results: ConversationInfo[] = [];
+
+		let cursor: Cursor | undefined;
+		scan: do {
+			const after = cursor;
+			const page = await this.harness.commit(
+				(tx) => tx.scanConversations({ order: "descending" }, 100, after),
+				BACKGROUND_CONTEXT,
+			);
+			const matches: Array<{ id: ConversationId; meta: ConversationMetaState }> = [];
+			for (const conv of page.items) {
+				const meta = await this.harness.snapshot(ConversationMetaDoc, conv.id, BACKGROUND_CONTEXT);
+				if (!meta) continue;
+				if (caller) {
+					if (!canAccessConversation(caller, meta.tenant)) continue;
+				} else if (tenantId !== undefined && meta.tenant.tenantId !== tenantId) {
+					continue;
+				}
+				if (!includeSubagents && (meta.parentConversationId || (meta.subagentDepth ?? 0) > 0)) {
+					continue;
+				}
+				if (options?.profile && meta.profile !== options.profile) {
+					continue;
+				}
+				matches.push({ id: conv.id, meta });
+				if (results.length + matches.length >= limit) break;
+			}
+			// Read modes for the matched page concurrently instead of one serial round-trip per row.
+			const modes = await Promise.all(
+				matches.map((match) => this.harness.snapshot(ConversationModeDoc, match.id, BACKGROUND_CONTEXT)),
+			);
+			for (let i = 0; i < matches.length; i += 1) {
+				const meta = matches[i]!.meta;
+				const modeDoc = modes[i];
+				results.push({
+					conversationId: String(matches[i]!.id),
+					tenant: deserializeTenantFromDoc(meta),
+					createdAt: meta.createdAt,
+					...(meta.forkedFrom ? { forkedFrom: { ...meta.forkedFrom } } : {}),
+					enabledToolPacks: [...meta.enabledToolPacks],
+					mode: modeDoc?.mode ?? "execute",
+					...(meta.profile ? { profile: meta.profile } : {}),
+					...(meta.parentConversationId ? { parentConversationId: meta.parentConversationId } : {}),
+				});
+			}
+			if (results.length >= limit) break scan;
+			cursor = page.next;
+		} while (cursor !== undefined);
+
+		return results;
+	}
+
+	listProfiles(): readonly AgentProfileSummary[] {
+		return this.profileRegistry ? this.profileRegistry.listSummaries() : [];
 	}
 
 	async forkConversation(
@@ -249,11 +371,32 @@ export class ConversationService implements HarnessPort {
 			throw new NotFoundError(`Conversation "${conversationId}" not found`);
 		}
 		// No caller supplied (trusted embedders such as the eval replay runner): inherit the parent's identity.
-		const childTenant = serializeTenantForDoc(overrides?.tenant ?? deserializeTenantFromDoc(parentMeta));
-
-		const selectedExtensions = overrides?.enabledToolPacks
-			? this.registryManager.resolveConversationExtensionSelection(overrides.enabledToolPacks)
+		const baseTenant = overrides?.tenant ?? deserializeTenantFromDoc(parentMeta);
+		const profile = overrides?.profile ? this.profileRegistry?.get(overrides.profile) : undefined;
+		if (overrides?.profile && !profile) {
+			throw new ValidationError(`Unknown agent profile "${overrides.profile}"`);
+		}
+		// Reapply the profile's permission narrowing for the forked principal; never widen.
+		const effectiveTenant =
+			profile?.permissions !== undefined
+				? { ...baseTenant, permissions: narrowSubagentPermissions(baseTenant, profile.name, true, profile) }
+				: baseTenant;
+		const childTenant = serializeTenantForDoc(effectiveTenant);
+		const childMemoryUserId = profile?.memoryNamespace
+			? resolveProfileMemoryUserId(effectiveTenant.userId, profile)
 			: undefined;
+
+		const requestedPacks = overrides?.enabledToolPacks ?? profile?.allowedToolPacks;
+		const allowedMcpServers =
+			overrides?.allowedMcpServers !== undefined
+				? [...overrides.allowedMcpServers]
+				: profile?.allowedMcpServers !== undefined
+					? [...profile.allowedMcpServers]
+					: undefined;
+		const selectedExtensions =
+			profile !== undefined || requestedPacks !== undefined || allowedMcpServers !== undefined
+				? this.registryManager.resolveConversationExtensionSelection(requestedPacks, allowedMcpServers)
+				: undefined;
 
 		const createdAt = this.now();
 		const fork = await parent.fork(
@@ -276,8 +419,17 @@ export class ConversationService implements HarnessPort {
 						entryId: atEntryId,
 					};
 					doc.tenant = childTenant;
-					if (overrides?.enabledToolPacks) {
-						doc.enabledToolPacks = [...overrides.enabledToolPacks];
+					if (requestedPacks !== undefined) {
+						doc.enabledToolPacks = [...requestedPacks];
+					}
+					if (profile !== undefined) {
+						doc.profile = profile.name;
+					}
+					if (allowedMcpServers !== undefined) {
+						doc.allowedMcpServers = allowedMcpServers;
+					}
+					if (childMemoryUserId !== undefined) {
+						doc.memoryUserId = childMemoryUserId;
 					}
 				},
 			},
@@ -300,6 +452,7 @@ export class ConversationService implements HarnessPort {
 				entryId: atEntryId,
 			},
 			enabledToolPacks: childMeta ? [...childMeta.enabledToolPacks] : [],
+			...(childMeta?.profile ? { profile: childMeta.profile } : {}),
 		};
 	}
 
