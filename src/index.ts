@@ -374,6 +374,7 @@ import {
 	proposeSkillDrafts,
 	rejectProposedSkill,
 	sanitizeSkillName,
+	sweepEvalStagedSkills,
 	type SkillEvalGateResult,
 } from "./learning/skill-promotion.js";
 import { createArtifactToolPack } from "./tools/artifact.tools.js";
@@ -665,6 +666,10 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		maxToolOutputBytes: options.capabilities?.maxToolOutputBytes ?? config.maxToolOutputBytes,
 		staleSkillDays: options.capabilities?.staleSkillDays ?? config.staleSkillDays,
 	};
+
+	// Quarantine any eval-gate staging copy left by a crashed gate run before the catalog is
+	// read for frozen indexes, so an unapproved draft can never go live via a stale stage.
+	sweepEvalStagedSkills(capabilities.skillsDir);
 
 	const simLog = new SimLog(appDb, { now });
 	const lessonLedger = new LessonLedger(appDb, { now });
@@ -1452,6 +1457,7 @@ export {
 	listProposedSkills,
 	proposeSkillDrafts,
 	gateProposedSkillWithEval,
+	sweepEvalStagedSkills,
 	sanitizeSkillName,
 	PROPOSED_SKILLS_DIRNAME,
 	type SkillEvalGateResult,

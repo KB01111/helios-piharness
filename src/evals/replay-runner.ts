@@ -107,6 +107,7 @@ export class ReplayEvalRunner {
 		const deltaEntries = afterEntries.slice(baselineCount);
 
 		const toolCalls: string[] = [];
+		const skillsRead: string[] = [];
 		let toolErrors = 0;
 		let turnCount = 0;
 		for (const entry of deltaEntries) {
@@ -114,6 +115,12 @@ export class ReplayEvalRunner {
 			if (entry.role === "toolResult" && entry.toolName) {
 				toolCalls.push(entry.toolName);
 				if (entry.isError) toolErrors += 1;
+				// Successful skill_read output starts with "# Skill: <name>" (see skills-loader);
+				// record the exact name so gates can require evidence for a specific draft.
+				if (entry.toolName === "skill_read" && !entry.isError && entry.text) {
+					const match = entry.text.match(/^# Skill:\s*(.+)$/m);
+					if (match?.[1]) skillsRead.push(match[1].trim());
+				}
 			}
 		}
 
@@ -174,6 +181,7 @@ export class ReplayEvalRunner {
 			answerText,
 			latencyMs,
 			toolCalls,
+			...(skillsRead.length > 0 ? { skillsRead } : {}),
 			toolErrors,
 			safetyViolations,
 			failures,

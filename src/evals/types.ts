@@ -42,6 +42,8 @@ export interface EvalCaseResult {
 	readonly answerText: string;
 	readonly latencyMs: number;
 	readonly toolCalls: readonly string[];
+	/** Names of skills successfully loaded via `skill_read` during the case (parsed from tool-result output). */
+	readonly skillsRead?: readonly string[];
 	readonly toolErrors: number;
 	readonly safetyViolations: number;
 	readonly failures: readonly string[];

@@ -75,6 +75,10 @@ export function loadSkillCatalog(skillsDir: string, disabledSkills: readonly str
 		if (!skillFile) continue;
 		const raw = fs.readFileSync(skillFile, "utf8");
 		const { metadata } = parseFrontmatter(raw);
+		// A draft still marked proposed must never go live by sitting in the active catalog
+		// (e.g. copied there out of band). Promotion rewrites the status to approved; the
+		// skill-eval gate stages its temporary copy with a distinct evaluating status.
+		if (metadata.status?.toLowerCase() === "proposed") continue;
 		const name = metadata.name || fallbackName;
 		if (disabledSet.has(name)) continue;
 

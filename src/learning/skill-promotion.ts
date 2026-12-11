@@ -286,10 +286,29 @@ export interface SkillEvalGateResult {
 	readonly suite?: EvalSuiteResult;
 }
 
+/** Tool that loads a skill body into context (see `createSkillsLoaderExtension`). */
+const SKILL_READ_TOOL = "skill_read";
+
 /**
  * Evaluates a proposed skill in `_proposed/<name>/SKILL.md` against matching harvested/evolve cases
  * via `ReplayEvalRunner` before promoting it to active. Blocks promotion if lint fails, safety
- * violations > 0, or pass rate drops below `minPassRate` (default 0.5 when matching cases exist).
+ * violations > 0, pass rate drops below `minPassRate` (default 0.5 when matching cases exist), or
+ * the draft was not actually exercised.
+ *
+ * The harness catalog deliberately ignores `_proposed/`, so a runner over the production harness
+ * cannot evaluate the draft in place — and a mock answer can contain the expected substrings
+ * without ever loading the skill, which would make this gate a false positive. To evaluate the
+ * draft for real, this function temporarily stages it as the active skill (refusing if an active
+ * skill of the same name already exists), runs the suite so new conversations include it in the
+ * frozen skills index and `skill_read` can load it, then always removes the staged copy. Every
+ * selected case must show this draft's name in its recorded `skillsRead` as evidence the draft
+ * body was loaded — reading some other skill does not satisfy the gate; gate cases should
+ * therefore declare `expectedToolNames: ["skill_read"]`. The staged copy carries an
+ * `eval-staged: true` marker and `status: evaluating` so a process crash mid-gate cannot silently
+ * promote it: `sweepEvalStagedSkills` (run at harness bootstrap) removes any staged copy left
+ * behind, and `loadSkillCatalog` never exposes a skill still marked `status: proposed`. Note the
+ * staging window is process-global (the skills dir is shared), so run gates as an offline
+ * operator action, not concurrent with live traffic you do not want seeing the draft name.
  */
 export async function gateProposedSkillWithEval(
 	skillsDir: string,
@@ -332,10 +351,48 @@ export async function gateProposedSkillWithEval(
 			: [];
 	const selected = matching.length > 0 ? matching : cases;
 	if (selected.length === 0) {
-		return { passed: true, matchedCases: 0, reasons: ["No eval cases available; passed lint gate"] };
+		return {
+			passed: false,
+			matchedCases: 0,
+			reasons: ["No eval cases available; cannot verify the proposed skill was exercised"],
+		};
 	}
 
-	const suite = await runner.runSuite(selected);
+	// Stage the draft as the active skill so the runner's harness can actually load it
+	// (its catalog ignores `_proposed/`). Refuse rather than evaluate ambiguous content when
+	// an active skill of the same name already exists, and always clean up afterwards.
+	const activeDir = activeDirFor(skillsDir, safe);
+	if (fs.existsSync(activeDir) || existingSkillNames(skillsDir).has(safe)) {
+		return {
+			passed: false,
+			matchedCases: selected.length,
+			reasons: [`Active skill "${safe}" already exists; cannot isolate evaluation of the proposed draft`],
+		};
+	}
+	try {
+		fs.mkdirSync(activeDir);
+	} catch {
+		return {
+			passed: false,
+			matchedCases: selected.length,
+			reasons: [`Could not stage proposed skill "${safe}" for evaluation (active dir unavailable)`],
+		};
+	}
+
+	let suite: EvalSuiteResult;
+	try {
+		// Mark the staged copy so a crash leftovers can be swept at startup and so the
+		// loader's `status: proposed` exclusion does not hide it during the gate.
+		const staged =
+			/^status:\s*proposed\s*$/m.test(raw)
+				? raw.replace(/^status:\s*proposed\s*$/m, "status: evaluating\neval-staged: true")
+				: raw.replace(/^---\n/, "---\neval-staged: true\nstatus: evaluating\n");
+		fs.writeFileSync(path.join(activeDir, "SKILL.md"), staged, "utf8");
+		suite = await runner.runSuite(selected);
+	} finally {
+		fs.rmSync(activeDir, { recursive: true, force: true });
+	}
+
 	const reasons: string[] = [];
 	if (suite.overallMetrics.safetyViolations > 0) {
 		reasons.push(`Safety violations detected (${suite.overallMetrics.safetyViolations})`);
@@ -346,10 +403,41 @@ export async function gateProposedSkillWithEval(
 			`Pass rate ${(suite.overallMetrics.passRate * 100).toFixed(1)}% below required ${(minPassRate * 100).toFixed(1)}%`,
 		);
 	}
+	{
+		const unexercised = suite.results.filter((r) => !r.skillsRead?.includes(safe));
+		if (unexercised.length > 0) {
+			reasons.push(
+				`Draft skill "${safe}" was not exercised (${SKILL_READ_TOOL} of this draft missing in case(s): ${unexercised
+					.map((r) => r.caseId)
+					.join(", ")}); refusing to pass the gate on answers that never loaded the draft`,
+			);
+		}
+	}
 	return {
 		passed: reasons.length === 0,
 		matchedCases: selected.length,
 		reasons: reasons.length > 0 ? reasons : ["Passed replay eval gate with zero safety violations"],
 		suite,
 	};
+}
+
+/**
+ * Removes active skill directories left behind by a crashed `gateProposedSkillWithEval` run
+ * (staged copies carry the `eval-staged: true` marker; the original draft remains untouched in
+ * `_proposed/`). Run at harness bootstrap before the catalog is read for frozen indexes.
+ * Returns the names removed. Never touches `_proposed/` or unmarked skills.
+ */
+export function sweepEvalStagedSkills(skillsDir: string): string[] {
+	if (!skillsDir || !fs.existsSync(skillsDir)) return [];
+	const removed: string[] = [];
+	for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+		if (!entry.isDirectory() || entry.name === PROPOSED_SKILLS_DIRNAME) continue;
+		const filePath = path.join(skillsDir, entry.name, "SKILL.md");
+		if (!fs.existsSync(filePath)) continue;
+		const raw = fs.readFileSync(filePath, "utf8");
+		if (!raw.includes("eval-staged: true")) continue;
+		fs.rmSync(path.join(skillsDir, entry.name), { recursive: true, force: true });
+		removed.push(entry.name);
+	}
+	return removed.sort();
 }

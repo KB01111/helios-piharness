@@ -1,6 +1,6 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "./config.js";
+import { loadConfig, type AppConfig } from "./config.js";
 import { ADMIN_PERMISSIONS, DEFAULT_PERMISSIONS } from "./contracts/tenant-context.js";
 import { checkAgainstBaseline, loadEvalSet, readBaseline, writeBaseline } from "./evals/eval-set.js";
 import { FrictionEvalHarvester } from "./evals/harvester.js";
@@ -30,6 +30,22 @@ function getFlag(args: readonly string[], name: string): string | undefined {
 
 function hasFlag(args: readonly string[], name: string): boolean {
 	return args.includes(name);
+}
+
+/**
+ * Resolves the config for a CLI run. `--live` must reload the config with mock models disabled:
+ * when mock mode was selected by `loadConfig` (no provider keys in env), the loaded `mainModel` /
+ * `fastModel` specs are the deterministic `test` specs, so merely flipping `useMockModels` to
+ * `false` afterwards would keep routing to the test provider. Reloading recomputes the real
+ * defaults (and derived defaults such as the verifier) while still honoring explicit
+ * `MAIN_MODEL` / `FAST_MODEL` env overrides.
+ */
+export function resolveCliConfig(env: Readonly<Record<string, string | undefined>>, live: boolean): AppConfig {
+	return live ? loadConfig({ ...env, USE_MOCK_MODELS: "false" }) : loadConfig(env);
+}
+
+function hasProviderKey(env: Readonly<Record<string, string | undefined>>): boolean {
+	return Boolean(env.ANTHROPIC_API_KEY || env.OPENAI_API_KEY || env.GEMINI_API_KEY || env.OPENROUTER_API_KEY);
 }
 
 const HELP_TEXT = [
@@ -77,24 +93,33 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
 		const concurrencyRaw = getFlag(rest, "--concurrency");
 		const concurrency = concurrencyRaw ? Math.max(1, Number.parseInt(concurrencyRaw, 10) || 3) : 3;
 
-		if (live && !env.ANTHROPIC_API_KEY && !env.OPENAI_API_KEY && !env.GEMINI_API_KEY && !env.OPENROUTER_API_KEY) {
+		if (live && !hasProviderKey(env)) {
 			stderr("--live needs a provider API key; refusing to run on mock model\n");
 			return 1;
 		}
-		const { cases } = loadEvalSet(path.join(config.evalsDir, "cases"));
+		const effectiveConfig = resolveCliConfig(env, live);
+		if (
+			live &&
+			(effectiveConfig.mainModel.provider === "test" ||
+				effectiveConfig.fastModel.provider === "test" ||
+				effectiveConfig.fastModelFallbacks.some((f) => f.provider === "test"))
+		) {
+			stderr("--live resolved to the test/mock model specs; set MAIN_MODEL/FAST_MODEL to a real provider:model\n");
+			return 1;
+		}
+		const { cases } = loadEvalSet(path.join(effectiveConfig.evalsDir, "cases"));
 		if (cases.length === 0) {
-			stderr(`No eval cases found in ${path.join(config.evalsDir, "cases")}\n`);
+			stderr(`No eval cases found in ${path.join(effectiveConfig.evalsDir, "cases")}\n`);
 			return 1;
 		}
 
 		const runtime = await bootstrapHarness({
 			config: {
-				...config,
+				...effectiveConfig,
 				piDbPath: ":memory:",
 				appDbPath: ":memory:",
 				sleepCycleSchedulerEnabled: false,
 				improvementSchedulerEnabled: false,
-				...(live ? { useMockModels: false } : {}),
 			},
 			improvements: false,
 			applyActiveImprovements: false,
@@ -126,7 +151,7 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
 			for (const r of suite.results.filter((item) => !item.passed)) {
 				stdout(`FAIL ${r.caseId}: ${r.failures.join("; ")}\n`);
 			}
-			const baselineFile = path.join(config.evalsDir, "baseline.json");
+			const baselineFile = path.join(effectiveConfig.evalsDir, "baseline.json");
 			if (update) {
 				writeBaseline(baselineFile, current);
 				stdout(`Baseline written to ${baselineFile}\n`);
@@ -196,13 +221,27 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
 		const tenantId = getFlag(rest, "--tenant") ?? "default";
 		const live = hasFlag(rest, "--live");
 
+		if (live && !hasProviderKey(env)) {
+			stderr("--live needs a provider API key; refusing to run on mock model\n");
+			return 1;
+		}
+		const effectiveConfig = resolveCliConfig(env, live);
+		if (
+			live &&
+			(effectiveConfig.mainModel.provider === "test" ||
+				effectiveConfig.fastModel.provider === "test" ||
+				effectiveConfig.fastModelFallbacks.some((f) => f.provider === "test"))
+		) {
+			stderr("--live resolved to the test/mock model specs; set MAIN_MODEL/FAST_MODEL to a real provider:model\n");
+			return 1;
+		}
+
 		const runtime = await bootstrapHarness({
 			config: {
-				...config,
+				...effectiveConfig,
 				piDbPath: ":memory:",
 				sleepCycleSchedulerEnabled: false,
 				improvementSchedulerEnabled: false,
-				...(live ? { useMockModels: false } : {}),
 			},
 			sleepCycleScheduler: false,
 			improvementScheduler: false,

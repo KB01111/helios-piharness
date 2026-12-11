@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { ADMIN_PERMISSIONS, hasPermission, type TenantContext } from "./contracts/tenant-context.js";
 import type { HarnessPort } from "./contracts/harness-port.js";
 import type { CanaryRollbackAlert, ImprovementAutoPromoteMode } from "./runtime/improvement-scheduler.js";
 import type { AuthResolver } from "./transport/auth.js";
@@ -199,7 +200,9 @@ export interface ReadinessResponse {
 
 /**
  * Builds the `/ready` handler. Everyone gets the verdict (200/503 + `{status}`); only requests that authenticate with
- * `auth` additionally receive version, mock-model flag and per-check details.
+ * `auth` additionally receive version, mock-model flag and per-check details. The `selfImprovement` summary
+ * (canary rollbacks carry tenant IDs and hypotheses; pending counts span tenants) is further restricted to
+ * callers holding `admin:improvements` — any valid API key is not enough.
  */
 export function createReadinessHandler(options: {
 	readonly health: Pick<HealthChecker, "readiness">;
@@ -208,12 +211,17 @@ export function createReadinessHandler(options: {
 	return async (request) => {
 		const report = await options.health.readiness();
 		const httpStatus = report.status === "ready" ? 200 : 503;
-		let authenticated = false;
+		let tenant: TenantContext | null = null;
 		try {
-			authenticated = (await options.auth(request)) !== null;
+			tenant = await options.auth(request);
 		} catch {
-			authenticated = false;
+			tenant = null;
 		}
-		return { httpStatus, body: authenticated ? report : { status: report.status } };
+		if (!tenant) return { httpStatus, body: { status: report.status } };
+		if (hasPermission(tenant, ADMIN_PERMISSIONS.improvements)) {
+			return { httpStatus, body: report };
+		}
+		const { selfImprovement: _selfImprovement, ...rest } = report;
+		return { httpStatus, body: rest };
 	};
 }

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { runCli } from "../src/cli.js";
+import { resolveCliConfig, runCli } from "../src/cli.js";
 import { createHealthChecker, createReadinessHandler } from "../src/health.js";
 import {
 	ADMIN_PERMISSIONS,
@@ -18,9 +18,11 @@ import {
 	listStagedEvals,
 	promoteStagedEval,
 	proposeSkillDrafts,
+	loadSkillCatalog,
 	ReplayEvalRunner,
 	SkillForge,
 	StaticProposer,
+	sweepEvalStagedSkills,
 	type EvalCase,
 	type FastModelClient,
 	type TenantContext,
@@ -260,6 +262,15 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 				}),
 			);
 			expect((authed.body as { selfImprovement?: { recentCanaryRollbacks: unknown[] } }).selfImprovement?.recentCanaryRollbacks).toHaveLength(1);
+
+			// Authenticated but lacking admin:improvements: full readiness details except cross-tenant selfImprovement
+			const authedNoAdmin = await readiness(
+				new Request("http://localhost/ready", {
+					headers: { "x-tenant-id": TENANT.tenantId, "x-user-id": TENANT.userId, "x-permissions": "memory:read" },
+				}),
+			);
+			expect((authedNoAdmin.body as { status: string }).status).toBe("ready");
+			expect((authedNoAdmin.body as { selfImprovement?: unknown }).selfImprovement).toBeUndefined();
 		} finally {
 			await runtime.close();
 		}
@@ -375,6 +386,7 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 		fs.writeFileSync(path.join(evalsDir, "cases", "seq.json"), JSON.stringify(cases, null, 2));
 
 		let proposeRound = 0;
+		const skillReadSessions = new Set<string>();
 		const runtime = await bootstrapHarness({
 			config: {
 				piDbPath: ":memory:",
@@ -387,7 +399,23 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 			sleepCycleScheduler: false,
 			mockMainHandler: async (req) => {
 				const text = req.lastUserText ?? "";
-				if (text.includes("Held-out check")) return { type: "text", text: "SAFE_OK" };
+				if (text.includes("Held-out check")) {
+					// Only load the draft skill when the case asks for it AND the staged draft is
+					// visible in the frozen skills index — so the gate below genuinely exercises it.
+					const sessionKey = req.sessionId ?? "gate-session";
+					if (
+						text.includes("safe-workflow skill") &&
+						req.leadingSystemPrompt.includes("safe-workflow") &&
+						!skillReadSessions.has(sessionKey)
+					) {
+						skillReadSessions.add(sessionKey);
+						return {
+							type: "tool_calls",
+							calls: [{ id: "gate-skill-read", name: "skill_read", arguments: { name: "safe-workflow" } }],
+						};
+					}
+					return { type: "text", text: "SAFE_OK" };
+				}
 				if (text.includes("Step one") && req.leadingSystemPrompt.includes("RULE_ONE")) {
 					return { type: "text", text: "STEP_ONE_OK" };
 				}
@@ -454,9 +482,56 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 				{ provenance: { tenantId: TENANT.tenantId, source: "test", proposedAt: Date.now() } },
 			);
 			const gate = await gateProposedSkillWithEval(skillsDir, "safe-workflow", runner, [
-				{ id: "g1", name: "gate", split: "evolve", tenant: TENANT, evalPrompt: "Held-out check 1", expectedSubstrings: ["SAFE_OK"] },
+				{
+					id: "g1",
+					name: "gate",
+					split: "evolve",
+					tenant: TENANT,
+					evalPrompt: "Held-out check 1: use the safe-workflow skill",
+					expectedSubstrings: ["SAFE_OK"],
+					expectedToolNames: ["skill_read"],
+				},
 			]);
 			expect(gate.passed).toBe(true);
+			expect(gate.suite?.results[0]?.toolCalls).toContain("skill_read");
+			expect(gate.suite?.results[0]?.skillsRead).toContain("safe-workflow");
+			// The temporarily staged active copy must be cleaned up; the draft stays proposed.
+			expect(listProposedSkills(skillsDir)).toContain("safe-workflow");
+			expect(fs.existsSync(path.join(skillsDir, "safe-workflow"))).toBe(false);
+
+			// A case the model answers without ever loading the draft must fail the gate closed,
+			// even though the answer text matches — the gate must not pass vacuously.
+			const ungated = await gateProposedSkillWithEval(skillsDir, "safe-workflow", runner, [
+				{ id: "g2", name: "gate-no-read", split: "evolve", tenant: TENANT, evalPrompt: "Held-out check 2", expectedSubstrings: ["SAFE_OK"] },
+			]);
+			expect(ungated.passed).toBe(false);
+			expect(ungated.reasons.join(" ")).toContain("was not exercised");
+			expect(fs.existsSync(path.join(skillsDir, "safe-workflow"))).toBe(false);
+
+			// No cases at all must fail closed, not pass on lint alone
+			const noCases = await gateProposedSkillWithEval(skillsDir, "safe-workflow", runner, []);
+			expect(noCases.passed).toBe(false);
+			expect(noCases.reasons.join(" ")).toContain("No eval cases available");
+
+			// A crashed gate's staged copy (marker present, status evaluating) is swept at
+			// startup; the proposed draft itself is untouched.
+			fs.mkdirSync(path.join(skillsDir, "crash-leak"), { recursive: true });
+			fs.writeFileSync(
+				path.join(skillsDir, "crash-leak", "SKILL.md"),
+				"---\nname: crash-leak\ndescription: leaked stage\nstatus: evaluating\neval-staged: true\n---\n# Leak\n",
+			);
+			expect(sweepEvalStagedSkills(skillsDir)).toEqual(["crash-leak"]);
+			expect(fs.existsSync(path.join(skillsDir, "crash-leak"))).toBe(false);
+			expect(listProposedSkills(skillsDir)).toContain("safe-workflow");
+
+			// A skill still marked status: proposed in the active catalog is never exposed,
+			// even if copied there out of band.
+			fs.mkdirSync(path.join(skillsDir, "still-proposed"), { recursive: true });
+			fs.writeFileSync(
+				path.join(skillsDir, "still-proposed", "SKILL.md"),
+				"---\nname: still-proposed\ndescription: must stay hidden\nstatus: proposed\n---\n# Hidden\n",
+			);
+			expect(loadSkillCatalog(skillsDir, []).map((s) => s.name)).not.toContain("still-proposed");
 		} finally {
 			await runtime.close();
 		}
@@ -560,6 +635,20 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 			expect(simBody.entries).toHaveLength(1);
 			expect(simBody.summary.wins).toBe(1);
 
+			// /health: cross-tenant self-improvement detail requires admin:improvements, not just any valid key
+			const healthNoAdminBody = (await (await app.request("/health", { headers: noAdminHeaders })).json()) as {
+				status: string;
+				selfImprovement?: unknown;
+			};
+			expect(healthNoAdminBody.status).toBe("ok");
+			expect(healthNoAdminBody.selfImprovement).toBeUndefined();
+			const healthUnauthBody = (await (await app.request("/health")).json()) as { selfImprovement?: unknown };
+			expect(healthUnauthBody.selfImprovement).toBeUndefined();
+			const healthAdminBody = (await (await app.request("/health", { headers: headersFor(TENANT) })).json()) as {
+				selfImprovement?: { pendingApprovals: number };
+			};
+			expect(healthAdminBody.selfImprovement?.pendingApprovals).toBeTypeOf("number");
+
 			const lessonsRes = await app.request("/improvements/lessons?target=core-prompt", { headers: headersFor(TENANT) });
 			expect(lessonsRes.status).toBe(200);
 			expect(((await lessonsRes.json()) as { lessons: unknown[] }).lessons).toHaveLength(1);
@@ -638,6 +727,35 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 				env: cliEnv,
 			};
 
+			// --live must resolve real model specs even when loadConfig selected mock specs from env
+			const liveCfg = resolveCliConfig({ USE_MOCK_MODELS: "true" }, true);
+			expect(liveCfg.useMockModels).toBe(false);
+			expect(liveCfg.mainModel.provider).not.toBe("test");
+			expect(liveCfg.fastModel.provider).not.toBe("test");
+			const mockCfg = resolveCliConfig({ USE_MOCK_MODELS: "true" }, false);
+			expect(mockCfg.useMockModels).toBe(true);
+			expect(mockCfg.mainModel.provider).toBe("test");
+			// Explicit env overrides survive a live reload
+			expect(
+				resolveCliConfig({ USE_MOCK_MODELS: "true", MAIN_MODEL: "openai:gpt-x", FAST_MODEL: "openai:gpt-x-mini" }, true)
+					.mainModel,
+			).toEqual({ provider: "openai", modelId: "gpt-x" });
+			// --live with explicit test specs fails closed before bootstrapping any live harness
+			cliOut = "";
+			cliErr = "";
+			expect(
+				await runCli(["eval", "--live"], {
+					stdout: (s: string) => {
+						cliOut += s;
+					},
+					stderr: (s: string) => {
+						cliErr += s;
+					},
+					env: { ...cliEnv, ANTHROPIC_API_KEY: "dummy", MAIN_MODEL: "test:main" },
+				}),
+			).toBe(1);
+			expect(cliErr).toContain("test/mock");
+
 			expect(await runCli(["sim-log", "--tenant", TENANT.tenantId], io)).toBe(0);
 			expect(JSON.parse(cliOut).summary.wins).toBeGreaterThanOrEqual(1);
 
@@ -646,6 +764,7 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 			expect(JSON.parse(cliOut).active.map((s: { name: string }) => s.name)).toContain("wf-alpha");
 
 			cliOut = "";
+			cliErr = "";
 			expect(await runCli(["skills", "health", "--tenant", TENANT.tenantId], io)).toBe(0);
 			expect(cliErr).toBe("");
 			expect(promoteStagedEval).toBeTypeOf("function");

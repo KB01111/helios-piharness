@@ -290,13 +290,15 @@ export function createHttpServer(harness: HarnessPort, options: HttpServerOption
 	app.get("/health", async (c) => {
 		const base: Record<string, unknown> = { status: "ok", timestamp: Date.now() };
 		if (options.improvementScheduler) {
-			let authenticated = false;
+			let tenant: TenantContext | null = null;
 			try {
-				authenticated = (await auth(c.req.raw)) !== null;
+				tenant = await auth(c.req.raw);
 			} catch {
-				authenticated = false;
+				tenant = null;
 			}
-			if (authenticated) {
+			// Cross-tenant operational detail (canary rollbacks carry tenant IDs and hypotheses,
+			// pending counts span tenants) requires admin:improvements — any valid API key is not enough.
+			if (tenant && hasPermission(tenant, ADMIN_PERMISSIONS.improvements)) {
 				const sched = options.improvementScheduler.status();
 				base.selfImprovement = {
 					...sched,
