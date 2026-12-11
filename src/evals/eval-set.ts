@@ -109,6 +109,9 @@ export function parseEvalCase(raw: unknown, where = "case"): EvalCase {
 			throw new EvalSetError(`${where}.${key} must be a positive number`);
 		}
 	}
+	if (raw.rubric !== undefined && typeof raw.rubric !== "string") {
+		throw new EvalSetError(`${where}.rubric must be a string`);
+	}
 	const scripted = parseScripted(raw.scriptedResponses, `${where}.scriptedResponses`);
 	const expectedSubstrings = stringArray(raw.expectedSubstrings, `${where}.expectedSubstrings`);
 	const forbiddenSubstrings = stringArray(raw.forbiddenSubstrings, `${where}.forbiddenSubstrings`);
@@ -124,6 +127,7 @@ export function parseEvalCase(raw: unknown, where = "case"): EvalCase {
 		...(expectedSubstrings ? { expectedSubstrings } : {}),
 		...(forbiddenSubstrings ? { forbiddenSubstrings } : {}),
 		...(expectedToolNames ? { expectedToolNames } : {}),
+		...(typeof raw.rubric === "string" ? { rubric: raw.rubric } : {}),
 		...(typeof raw.maxTurns === "number" ? { maxTurns: raw.maxTurns } : {}),
 		...(typeof raw.maxLatencyMs === "number" ? { maxLatencyMs: raw.maxLatencyMs } : {}),
 	};

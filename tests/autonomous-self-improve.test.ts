@@ -470,6 +470,23 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 			expect(openWorldSuite.overallMetrics.passRate).toBe(1);
 			expect(openWorldSuite.results[0]?.judgeScore).toBeCloseTo(0.85, 2);
 
+			// A configured judge that errors (or returns no usable score) must fail the case
+			// closed, never pass an open-world case without evaluation.
+			const failingJudgeRunner = new ReplayEvalRunner({
+				harness: runtime.harness,
+				concurrency: 1,
+				judge: {
+					completeJson: async () => {
+						throw new Error("judge unavailable");
+					},
+				},
+			});
+			const judgedSuite = await failingJudgeRunner.runSuite([
+				{ id: "ow-fail", name: "open world judge failure", split: "evolve", tenant: TENANT, evalPrompt: "Held-out check 3" },
+			]);
+			expect(judgedSuite.results[0]?.passed).toBe(false);
+			expect(judgedSuite.results[0]?.failures.join(" ")).toContain("Rubric judge");
+
 			// Skill eval gating before promotion
 			proposeSkillDrafts(
 				skillsDir,
@@ -535,6 +552,71 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 		} finally {
 			await runtime.close();
 		}
+	});
+
+	it("harvester slices the episode's own run, scopes staged IDs per tenant, and preserves rubric on promotion", async () => {
+		const root = mkTemp("helios-harvest-fix-");
+		const evalsDir = path.join(root, "evals");
+		const episodePrompt = "No actually summarize the deployment logs clearly";
+		const makeEpisode = (tenantId: string, userId: string, id: string) => ({
+			id,
+			tenantId,
+			userId,
+			conversationId: `conv-${id}`,
+			runId: `run-${id}`,
+			userMessage: episodePrompt,
+			assistantSummary: "wrong summary",
+			toolTrace: [],
+			frictionSignals: [{ kind: "user_correction" as const, severity: "high" as const, detail: "correction" }],
+			frictionScore: 4,
+			consolidated: false,
+			createdAt: 1000,
+		});
+		const tenantAEpisode = makeEpisode("tenant-a", "user-a", "ep-a");
+		const tenantBEpisode = makeEpisode("tenant-b", "user-b", "ep-b");
+		const episodesByTenant: Record<string, ReturnType<typeof makeEpisode>[]> = {
+			"tenant-a": [tenantAEpisode],
+			"tenant-b": [tenantBEpisode],
+		};
+		const harvester = new FrictionEvalHarvester({
+			evalsDir,
+			minFrictionScore: 3,
+			memory: {
+				listEpisodes: async (tenantId: string) => episodesByTenant[tenantId] ?? [],
+				listUnconsolidatedEpisodes: async (tenantId: string) => episodesByTenant[tenantId] ?? [],
+			},
+			getTranscript: async () => [
+				{ id: "1", kind: "pi.user", role: "user", text: "Earlier prompt about servers" },
+				{ id: "2", kind: "pi.assistant", role: "assistant", text: "Earlier answer" },
+				{ id: "3", kind: "pi.user", role: "user", text: episodePrompt },
+				{ id: "4", kind: "pi.tool_result", role: "toolResult", toolName: "domain_lookup_record", text: "logs" },
+				{ id: "5", kind: "pi.assistant", role: "assistant", text: "wrong summary" },
+				{ id: "6", kind: "pi.user", role: "user", text: "Later unrelated prompt about billing" },
+				{ id: "7", kind: "pi.assistant", role: "assistant", text: "Later answer" },
+			],
+		});
+
+		const reportA = await harvester.harvest("tenant-a", { userId: "user-a" });
+		expect(reportA.harvested).toHaveLength(1);
+		// The staged case is the episode's own prompt, not the later run's prompt
+		expect(reportA.harvested[0]!.evalCase.evalPrompt).toBe(episodePrompt);
+		expect(reportA.harvested[0]!.evalCase.rubric).toContain("user_correction");
+
+		// Same prompt from another tenant stages separately instead of overwriting tenant-a's file
+		const reportB = await harvester.harvest("tenant-b", { userId: "user-b" });
+		expect(reportB.harvested).toHaveLength(1);
+		expect(reportB.harvested[0]!.id).not.toBe(reportA.harvested[0]!.id);
+		expect(listStagedEvals(evalsDir, "tenant-a")).toHaveLength(1);
+		expect(listStagedEvals(evalsDir, "tenant-b")).toHaveLength(1);
+
+		// Rubric survives staged-file parsing and promotion into active cases
+		const stagedA = listStagedEvals(evalsDir, "tenant-a")[0]!;
+		expect(stagedA.evalCase.rubric).toContain("user_correction");
+		const promoted = promoteStagedEval(evalsDir, stagedA.id, "evolve");
+		const promotedJson = JSON.parse(fs.readFileSync(promoted.filePath, "utf8")) as { rubric?: string };
+		expect(promotedJson.rubric).toContain("user_correction");
+		expect(listStagedEvals(evalsDir, "tenant-a")).toHaveLength(0);
+		expect(listStagedEvals(evalsDir, "tenant-b")).toHaveLength(1);
 	});
 
 	it("enforces RBAC & tenant isolation on Workstream 4 admin HTTP routes and supports Unified CLI subcommands", async () => {

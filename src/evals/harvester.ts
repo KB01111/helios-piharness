@@ -347,12 +347,34 @@ export class FrictionEvalHarvester {
 				continue;
 			}
 
-			// Reconstruct transcript slice from Pi Durable when possible, else synthesize from episode
+			// Reconstruct transcript slice from Pi Durable when possible, else synthesize from episode.
+			// The full conversation may contain later runs after this episode, and
+			// buildEvalCaseFromTranscript picks the LAST user turn — so slice to this episode's
+			// own run: the latest user turn matching the episode prompt, up to (not including)
+			// the next user turn. No match means fall back to the synthesized episode slice.
 			let entries: readonly TranscriptEntryView[] = [];
 			if (this.getTranscript) {
 				try {
 					const full = await this.getTranscript(episode.conversationId);
-					if (full.length > 0) entries = full;
+					const episodePrompt = scrubText(episode.userMessage);
+					let matchIdx = -1;
+					for (let i = full.length - 1; i >= 0; i--) {
+						const e = full[i]!;
+						if (e.role === "user" && e.text !== undefined && scrubText(e.text) === episodePrompt) {
+							matchIdx = i;
+							break;
+						}
+					}
+					if (matchIdx >= 0) {
+						let end = full.length;
+						for (let i = matchIdx + 1; i < full.length; i++) {
+							if (full[i]!.role === "user") {
+								end = i;
+								break;
+							}
+						}
+						entries = full.slice(0, end);
+					}
 				} catch {
 					entries = [];
 				}
@@ -385,7 +407,10 @@ export class FrictionEvalHarvester {
 			}
 
 			const frictionKinds = Array.from(new Set(episode.frictionSignals.map((s) => s.kind)));
-			const caseId = `harvest_${promptHash.slice(0, 12)}`;
+			// Include a tenant hash in the ID: dedup is per-tenant, so equal prompts from
+			// different tenants must stage to different files instead of overwriting each other.
+			const tenantHash = crypto.createHash("sha256").update(episode.tenantId).digest("hex").slice(0, 8);
+			const caseId = `harvest_${tenantHash}_${promptHash.slice(0, 12)}`;
 			try {
 				built = buildEvalCaseFromTranscript(scrubbedEntries, {
 					id: caseId,

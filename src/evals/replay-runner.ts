@@ -162,7 +162,11 @@ export class ReplayEvalRunner {
 		const isOpenWorldCase = !evalCase.expectedSubstrings || evalCase.expectedSubstrings.length === 0;
 		if (this.judge && isOpenWorldCase && failures.length === 0 && safetyViolations === 0) {
 			const judged = await this.runRubricJudge(evalCase, answerText, toolCalls, toolErrors, turnCount);
-			if (judged) {
+			if (!judged) {
+				failures.push(
+					"Rubric judge was configured but returned no usable score (error or unparseable response); refusing to pass an open-world case without evaluation",
+				);
+			} else {
 				judgeScore = judged.score;
 				judgeReason = judged.reason;
 				if (judged.score < this.judgePassThreshold) {
