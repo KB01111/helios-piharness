@@ -13,7 +13,7 @@ import { EMBEDDED_LIMITS, encodeSidecarMessage, type SidecarMessage } from "./em
 
 async function main(): Promise<number> {
 	// If the host is gone its end of the pipe is closed: there is nobody left to tell, so just stop.
-	process.stdout.on("error", () => process.exit(1));
+	process.stdout.on("error", () => finish(1));
 	const protocolOut = process.stdout.write.bind(process.stdout);
 	process.stdout.write = ((...args: Parameters<typeof process.stderr.write>) =>
 		process.stderr.write(...args)) as typeof process.stdout.write;
@@ -48,13 +48,18 @@ async function main(): Promise<number> {
 	return code;
 }
 
+function finish(code: number): void {
+	if (process.exitCode !== 1) process.exitCode = code;
+	// Close the pipe and let Node drain pending reads, including after a host tool reply.
+	process.stdin.destroy();
+	// An unrelated provider handle must not keep the one-run sidecar alive indefinitely.
+	setTimeout(() => process.exit(process.exitCode ?? code), 5_000).unref();
+}
+
 main().then(
-	(code) => {
-		// Do not wait for lingering handles (timers, sockets of a cancelled provider request).
-		process.exit(code);
-	},
+	finish,
 	(error: unknown) => {
 		process.stderr.write(`${JSON.stringify({ level: "error", event: "sidecar_failed", message: String(error) })}\n`);
-		process.exit(1);
+		finish(1);
 	},
 );

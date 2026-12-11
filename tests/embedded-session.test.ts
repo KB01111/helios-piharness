@@ -477,9 +477,10 @@ describe("sidecar process", () => {
 		}
 	}, 60_000);
 
-	it("runs the compiled dist/sidecar.js under Node --permission confinement and stripped env", async () => {
+	it("runs the confined sidecar through a host tool reply and exits with stdin still open", async () => {
 		const { existsSync } = await import("node:fs");
 		const { spawn } = await import("node:child_process");
+		const { createInterface } = await import("node:readline");
 		const harnessRoot = path.resolve(import.meta.dirname, "..");
 		const entry = path.join(harnessRoot, "dist", "sidecar.js");
 		if (!existsSync(entry)) return;
@@ -487,6 +488,7 @@ describe("sidecar process", () => {
 		const baseUrl = await fake.start();
 		const dataDir = mkdtempSync(path.join(os.tmpdir(), "helios-sidecar-perm-"));
 		try {
+			fake.reply(() => toolCallChunks("read_file", { path: "owned.txt" }));
 			fake.reply(() => textChunks("confined sidecar ok"));
 			const env: Record<string, string> = {
 				NODE_ENV: "production",
@@ -519,24 +521,30 @@ describe("sidecar process", () => {
 			);
 			let stdout = "";
 			let stderr = "";
-			let readySeen = false;
-			child.stdout.on("data", (chunk: Buffer) => {
-				stdout += chunk.toString("utf8");
-				if (!readySeen && stdout.includes('"type":"ready"')) {
-					readySeen = true;
-					child.stdin.write(`${runLine(baseUrl, { tools: [] })}\n`);
+			const messages: SidecarMessage[] = [];
+			createInterface({ input: child.stdout }).on("line", (line) => {
+				stdout += line + "\n";
+				const message = JSON.parse(line) as SidecarMessage;
+				messages.push(message);
+				if (message.type === "ready") {
+					child.stdin.write(`${runLine(baseUrl)}\n`);
+				} else if (message.type === "host_tool") {
+					child.stdin.write(
+						JSON.stringify({
+							type: "tool_result",
+							callId: message.callId,
+							isError: true,
+							content: "Fixture host denied the read.",
+						}) + "\n",
+					);
 				}
 			});
 			child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
 			const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
 
 			expect(code, `stderr: ${stderr}`).toBe(0);
-			expect(readySeen).toBe(true);
-			const messages = stdout
-				.split("\n")
-				.filter(Boolean)
-				.map((line) => JSON.parse(line) as SidecarMessage);
 			expect(messages[0]).toEqual({ type: "ready", protocol: 1 });
+			expect(messages.filter((message) => message.type === "host_tool")).toHaveLength(1);
 			expect(messages.at(-1)).toMatchObject({ type: "done", status: "done", answer: "confined sidecar ok" });
 			expect(stdout).not.toContain("sk-confined-secret");
 			expect(stderr).not.toContain("sk-confined-secret");
