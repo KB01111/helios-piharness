@@ -5,11 +5,14 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createModels } from "@earendil-works/pi-ai/models";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { registerCustomProvider } from "../src/runtime/custom-provider.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ThinkingLevelSetting } from "../src/index.js";
+import { createHostToolPack, type HostToolBridge, type HostToolOutcome } from "../src/embedded/host-tools.js";
 import { lfLines } from "../src/embedded/framing.js";
 import { parseHostMessage, type RunRequest, type SidecarMessage } from "../src/embedded/protocol.js";
-import { runEmbeddedSession } from "../src/embedded/session.js";
+import { EventForwarder, runEmbeddedSession } from "../src/embedded/session.js";
 
 // Each test boots a real harness (database, extensions, provider client); CI machines can be slow to do that cold.
 vi.setConfig({ testTimeout: 30_000 });
@@ -628,7 +631,7 @@ describe("sidecar process", () => {
 		const { createInterface } = await import("node:readline");
 		const harnessRoot = path.resolve(import.meta.dirname, "..");
 		const entry = path.join(harnessRoot, "dist", "sidecar.js");
-		if (!existsSync(entry)) return;
+		expect(existsSync(entry), "dist/sidecar.js must be built before this suite").toBe(true);
 		const fake = new FakeOpenAi();
 		const baseUrl = await fake.start();
 		const dataDir = mkdtempSync(path.join(os.tmpdir(), "helios-sidecar-perm-"));
@@ -706,8 +709,30 @@ describe("custom provider endpoints", () => {
 		const config = { id: "local", modelId: "m", api: "openai-completions", baseUrl: "http://localhost/v1" } as const;
 		registerCustomProvider(models, { ...config, maxTokens: 0.25, contextWindow: 0.5 });
 		expect(models.getModel("local", "m")).toMatchObject({ maxTokens: 1, contextWindow: 1 });
-		registerCustomProvider(models, { ...config, maxTokens: 0, contextWindow: -1 });
-		expect(models.getModel("local", "m")).toMatchObject({ maxTokens: 16_384, contextWindow: 128_000 });
+		const freshModels = createModels();
+		registerCustomProvider(freshModels, { ...config, maxTokens: 0, contextWindow: -1 });
+		expect(freshModels.getModel("local", "m")).toMatchObject({ maxTokens: 16_384, contextWindow: 128_000 });
+	});
+
+	it("refuses to overwrite an already-registered provider id and keeps the original model", () => {
+		const thinkingLevel: ThinkingLevelSetting = "high";
+		expect(thinkingLevel).toBe("high");
+		const models = createModels();
+		const config = { id: "local", modelId: "m", api: "openai-completions", baseUrl: "http://localhost/v1" } as const;
+		registerCustomProvider(models, config);
+		expect(() => registerCustomProvider(models, { ...config, modelId: "other" })).toThrow(/already registered/);
+		expect(models.getModel("local", "m")).toMatchObject({ id: "m", provider: "local" });
+		expect(models.getModel("local", "other")).toBeUndefined();
+
+		// A built-in registered on the catalog is detected the same way.
+		const builtInModels = createModels();
+		builtInModels.setProvider(anthropicProvider());
+		const builtInModel = builtInModels.getModels("anthropic")[0];
+		expect(builtInModel).toBeDefined();
+		expect(() =>
+			registerCustomProvider(builtInModels, { id: "anthropic", modelId: "m", api: "anthropic-messages", baseUrl: "https://example.com" }),
+		).toThrow(/already registered/);
+		expect(builtInModels.getModel("anthropic", builtInModel!.id)).toMatchObject({ id: builtInModel!.id });
 	});
 
 	it("keeps OpenAI-style roots and strips the /v1 the Anthropic SDK appends itself", async () => {
@@ -875,5 +900,75 @@ describe("host tool names", () => {
 			await fake.stop();
 			rmSync(dataDir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("host tool invocation ids and retry-held streaming", () => {
+	it("gives a reused provider call id a fresh host call id per invocation", async () => {
+		const pending = new Map<string, (outcome: HostToolOutcome) => void>();
+		const bridge: HostToolBridge = {
+			call(callId) {
+				return new Promise<HostToolOutcome>((resolve) => pending.set(callId, resolve));
+			},
+		};
+		const pack = createHostToolPack(
+			[
+				{
+					name: "read_file",
+					description: "read a file",
+					parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+				},
+			],
+			bridge,
+		);
+		const tool = pack.tools[0]!;
+		const meta = {
+			tenant: { tenantId: "t", userId: "u", permissions: [], workspaceId: null, metadata: null },
+			createdAt: 1,
+			frozenCoreMemory: "",
+			frozenCoreMemoryAt: 0,
+			frozenSkillsIndex: "",
+			enabledToolPacks: [],
+			forkedFrom: null,
+			subagentDepth: 0,
+			parentConversationId: null,
+			profile: "execute",
+			allowedMcpServers: null,
+			memoryUserId: null,
+		};
+		// Identical conversation and provider call id on both invocations, as after a provider-side reuse.
+		const api = { conversationId: "conv-1", callId: "same-provider-id", snapshot: async () => meta } as never;
+		const first = tool.execute({ path: "a.txt" } as never, api, {} as never);
+		const second = tool.execute({ path: "b.txt" } as never, api, {} as never);
+		await vi.waitFor(() => expect(pending.size).toBe(2));
+		const [firstId, secondId] = [...pending.keys()];
+		expect(firstId).not.toBe(secondId);
+		expect(firstId!.length).toBeLessThanOrEqual(200);
+		pending.get(secondId!)!({ isError: false, content: "beta-result" });
+		pending.get(firstId!)!({ isError: false, content: "alpha-result" });
+		const [firstResult, secondResult] = await Promise.all([first, second]);
+		expect(JSON.stringify(firstResult)).toContain("alpha-result");
+		expect(JSON.stringify(secondResult)).toContain("beta-result");
+	});
+
+	it("holds a divergent retry's deltas and reconciles against the pre-retry streamed prefix", () => {
+		const sent: SidecarMessage[] = [];
+		const forwarder = new EventForwarder((message) => sent.push(message), new Set());
+		const conversationId = "conv-1";
+		forwarder.handle({ type: "text_delta", conversationId, delta: "Hello ", fullText: "Hello " });
+		forwarder.handle({ type: "text_delta", conversationId, delta: "world", fullText: "Hello world" });
+		// A provider retry restarts generation with divergent text.
+		forwarder.handle({ type: "text_delta", conversationId, delta: "Retry leak", fullText: "Goodbye Retry leak" });
+		forwarder.handle({ type: "text_delta", conversationId, delta: " more", fullText: "Goodbye Retry leak more" });
+		forwarder.handle({
+			type: "entry_appended",
+			conversationId,
+			entry: { id: "e1", kind: "assistant", role: "assistant", text: "Hello world!" },
+		});
+		expect(streamedText(sent)).toBe("Hello world!");
+		expect(streamedText(sent)).not.toContain("Retry leak");
+		// Normal streaming resumes for the next message once the committed entry clears the hold.
+		forwarder.handle({ type: "text_delta", conversationId, delta: "Next", fullText: "Next" });
+		expect(streamedText(sent)).toBe("Hello world!Next");
 	});
 });

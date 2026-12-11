@@ -1206,7 +1206,9 @@ export function createSubagentToolPack(options: SubagentToolPackOptions): ToolPa
 	return defineToolPack({
 		name: "subagents",
 		description:
-			"Durable bounded subagent delegation (sync, parallel, and background start/status across specialist profiles) and independent advisor second opinions.",
+			options.allowBackground === false
+				? "Durable bounded subagent delegation (sync and parallel across specialist profiles) and independent advisor second opinions."
+				: "Durable bounded subagent delegation (sync, parallel, and background start/status across specialist profiles) and independent advisor second opinions.",
 		tools: options.allowBackground === false
 			? [subagentDelegate, subagentParallel, advisorConsult]
 			: [subagentDelegate, subagentParallel, subagentStart, subagentStatus, advisorConsult],

@@ -14,6 +14,24 @@ const TENANT: TenantContext = {
 };
 
 describe("Durable Subagents & Advisor", () => {
+	it("advertises background subagents only when they are allowed", async () => {
+		const { createSubagentToolPack } = await import("../src/tools/subagent.tools.js");
+		const defaultModel = { provider: "test", modelId: "main" };
+
+		const syncPack = createSubagentToolPack({ defaultModel, allowBackground: false });
+		expect(syncPack.tools.map((tool) => tool.name)).not.toContain("subagent_start");
+		expect(syncPack.tools.map((tool) => tool.name)).not.toContain("subagent_status");
+		expect(syncPack.description).not.toContain("background");
+
+		const backgroundPack = createSubagentToolPack({ defaultModel });
+		expect(backgroundPack.tools.map((tool) => tool.name)).toContain("subagent_start");
+		expect(backgroundPack.tools.map((tool) => tool.name)).toContain("subagent_status");
+		expect(backgroundPack.description).toContain("background");
+
+		const explicitPack = createSubagentToolPack({ defaultModel, allowBackground: true });
+		expect(explicitPack.description).toContain("background");
+	});
+
 	it("narrowSubagentPermissions never widens permissions and strips admin privileges", () => {
 		const readOnlyParent: TenantContext = {
 			tenantId: "t",

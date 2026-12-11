@@ -125,6 +125,10 @@ export function validateCustomThinkingLevel(config: CustomProviderConfig, level:
 /** Registers the provider and its single model on `models`. */
 export function registerCustomProvider(models: MutableModels, config: CustomProviderConfig): void {
 	validateCustomProvider(config);
+	// `setProvider` is an upsert: refuse to silently replace a built-in or previously registered provider.
+	if (models.getProvider(config.id) !== undefined) {
+		throw new Error(`A provider with id "${config.id}" is already registered.`);
+	}
 	const baseUrl = normalizeBaseUrl(config.api, config.baseUrl);
 	const baseStreams =
 		config.api === "anthropic-messages"

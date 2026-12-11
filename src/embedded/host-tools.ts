@@ -62,6 +62,9 @@ export function assertHostToolNameAllowed(name: string): void {
  */
 export function createHostToolPack(specs: readonly HostToolSpec[], bridge: HostToolBridge): ToolPackDefinition {
 	for (const spec of specs) assertHostToolNameAllowed(spec.name);
+	// A provider may reuse a call id within one conversation after the first call settled; the counter
+	// keeps the host idempotency key unique per invocation so a reused id cannot return a stale result.
+	let invocationCounter = 0;
 	const tools = specs.map((spec) =>
 		createTenantScopedTool({
 			name: spec.name,
@@ -73,7 +76,7 @@ export function createHostToolPack(specs: readonly HostToolSpec[], bridge: HostT
 			async execute(args, _tenant, api, context) {
 				// Host ids are opaque and bounded even when the provider uses a long id.
 				const callId = createHash("sha256")
-					.update(JSON.stringify([String(api.conversationId), api.callId]))
+					.update(JSON.stringify([String(api.conversationId), api.callId, ++invocationCounter]))
 					.digest("hex");
 				const outcome = await bridge.call(callId, spec.name, (args ?? {}) as Record<string, unknown>, context.abortSignal);
 				const text =

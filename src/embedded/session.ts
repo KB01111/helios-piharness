@@ -137,12 +137,14 @@ function totalUsage(usage: Awaited<ReturnType<BootstrappedHarness["harness"]["ge
  * up to exactly what the model said, even when the provider answered faster than the watcher publishes partial
  * state (the harness may then report the message only once it is committed).
  */
-class EventForwarder {
+export class EventForwarder {
 	private readonly seen = new Map<string, "started" | "ended">();
 	private readonly toolNames = new Map<string, string>();
 	private readonly seenEntries = new Set<string>();
 	/** Text already forwarded for the assistant message currently being streamed. */
 	private streamed = "";
+	/** A retry diverged from already-streamed text; hold further deltas until the committed entry arrives. */
+	private retryHeld = false;
 	private idle = false;
 	private onUpdate?: () => void;
 
@@ -199,15 +201,19 @@ class EventForwarder {
 			return;
 		}
 		if (event.type === "text_delta") {
+			// Text already sent to the host cannot be retracted (the protocol has no reset message), so a
+			// retry that diverges from it must not compound the corruption: hold every further delta and
+			// keep `streamed` anchored to what the host actually received until the committed entry lands.
+			if (this.retryHeld) return;
 			if (event.fullText.startsWith(this.streamed)) {
 				this.emitText(event.fullText.slice(this.streamed.length));
+				this.streamed = event.fullText;
 			} else if (this.streamed === "") {
 				this.emitText(event.fullText || event.delta);
+				this.streamed = event.fullText;
 			} else {
-				// A retry restarted generation after partial text; keep tracking from the new fullText without duplicating.
-				this.emitText(event.delta);
+				this.retryHeld = true;
 			}
-			this.streamed = event.fullText;
 			return;
 		}
 		if (event.type === "entry_appended") {
@@ -217,6 +223,7 @@ class EventForwarder {
 				if (text.startsWith(this.streamed)) this.emitText(text.slice(this.streamed.length));
 				else if (this.streamed === "") this.emitText(text);
 				this.streamed = "";
+				this.retryHeld = false;
 			} else if (
 				event.entry.role === "toolResult" &&
 				event.entry.toolCallId &&
