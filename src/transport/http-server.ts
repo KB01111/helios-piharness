@@ -28,7 +28,6 @@ import type { SimLog, SimLogOutcome } from "../learning/sim-log.js";
 import type { SkillDojo } from "../learning/skill-dojo.js";
 import {
 	listProposedSkills,
-	promoteProposedSkill,
 	rejectProposedSkill,
 	sanitizeSkillName,
 } from "../learning/skill-promotion.js";
@@ -870,30 +869,15 @@ export function createHttpServer(harness: HarnessPort, options: HttpServerOption
 		});
 	}
 
-	// --- Proposed skills promotion / rejection routes (admin:skills) ----------------------------------------------
+	// --- Proposed skills list / rejection routes (admin:skills) ----------------------------------------------
+	// Promotion is deliberately NOT exposed over HTTP: `promoteProposedSkill` is an explicit,
+	// operator-invoked offline step (CLI `skills promote`) that activates a process-global skill,
+	// so a tenant-scoped API key must never be able to trigger it.
 	if (options.skillsDir) {
 		const skillsDir = options.skillsDir;
 		app.get("/skills/proposed", (c) => {
 			requirePermission(c.get("tenant"), ADMIN_PERMISSIONS.skills);
 			return c.json({ proposed: listProposedSkills(skillsDir) });
-		});
-
-		app.post("/skills/proposed/:name/promote", (c) => {
-			requirePermission(c.get("tenant"), ADMIN_PERMISSIONS.skills);
-			const name = c.req.param("name");
-			const safe = sanitizeSkillName(name);
-			if (!safe || safe !== name) throw new ValidationError(`Invalid proposed skill name "${name}"`);
-			try {
-				const result = promoteProposedSkill(skillsDir, name);
-				return c.json({ promoted: true, ...result });
-			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				if (/No proposed skill/.test(msg)) throw new NotFoundError(msg);
-				if (/already exists|failed security lint/i.test(msg)) {
-					throw new HarnessError(msg, 409, "skill_promote_conflict");
-				}
-				throw err;
-			}
 		});
 
 		app.post("/skills/proposed/:name/reject", (c) => {

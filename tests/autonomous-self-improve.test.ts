@@ -667,18 +667,20 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 			expect(proposedRes.status).toBe(200);
 			expect(((await proposedRes.json()) as { proposed: string[] }).proposed).toEqual(["wf-alpha", "wf-beta"]);
 
+			// Promotion is operator-only (offline CLI), never over HTTP
 			const promoteSkillRes = await app.request("/skills/proposed/wf-alpha/promote", {
 				method: "POST",
 				headers: headersFor(TENANT),
 			});
-			expect(promoteSkillRes.status).toBe(200);
+			expect(promoteSkillRes.status).toBe(404);
+			expect(listProposedSkills(skillsDir)).toContain("wf-alpha");
 
 			const rejectSkillRes = await app.request("/skills/proposed/wf-beta/reject", {
 				method: "POST",
 				headers: headersFor(TENANT),
 			});
 			expect(rejectSkillRes.status).toBe(200);
-			expect(listProposedSkills(skillsDir)).toEqual([]);
+			expect(listProposedSkills(skillsDir)).toEqual(["wf-alpha"]);
 
 			// Cross-tenant staged eval access returns 404
 			expect(
@@ -758,6 +760,12 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 
 			expect(await runCli(["sim-log", "--tenant", TENANT.tenantId], io)).toBe(0);
 			expect(JSON.parse(cliOut).summary.wins).toBeGreaterThanOrEqual(1);
+
+			// Promotion happens through the operator CLI, not HTTP
+			cliOut = "";
+			expect(await runCli(["skills", "promote", "wf-alpha"], io)).toBe(0);
+			expect(JSON.parse(cliOut).promoted).toBe(true);
+			expect(listProposedSkills(skillsDir)).toEqual([]);
 
 			cliOut = "";
 			expect(await runCli(["skills", "list"], io)).toBe(0);
