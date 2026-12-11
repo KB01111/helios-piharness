@@ -103,6 +103,11 @@ function str(value: unknown, field: string, max: number): string {
 	return value;
 }
 
+function bool(value: unknown, field: string): boolean {
+	if (typeof value !== "boolean") throw new Error(`${field} must be a boolean`);
+	return value;
+}
+
 export function isValidToolName(name: string): boolean {
 	return TOOL_NAME.test(name);
 }
@@ -118,7 +123,8 @@ function parseTool(raw: unknown, index: number): HostToolSpec {
 	if (Buffer.byteLength(JSON.stringify(parameters), "utf8") > EMBEDDED_LIMITS.maxToolSchemaBytes) {
 		throw new Error(`tools[${index}].parameters is too large`);
 	}
-	return { name, description, parameters, readOnly: raw.readOnly === true };
+	const readOnly = raw.readOnly === undefined ? false : bool(raw.readOnly, `tools[${index}].readOnly`);
+	return { name, description, parameters, readOnly };
 }
 
 function parseRun(raw: Record<string, unknown>): RunRequest {
@@ -181,7 +187,8 @@ function parseRun(raw: Record<string, unknown>): RunRequest {
 		}
 		modelMaxRetries = raw.modelMaxRetries;
 	}
-	const subagents = raw.subagents === undefined ? undefined : raw.subagents === true;
+	const subagents = raw.subagents === undefined ? undefined : bool(raw.subagents, "subagents");
+	const reasoning = provider.reasoning === undefined ? false : bool(provider.reasoning, "provider.reasoning");
 	const tools = raw.tools === undefined ? [] : raw.tools;
 	if (!Array.isArray(tools)) throw new Error("tools must be an array");
 	if (tools.length > EMBEDDED_LIMITS.maxTools) throw new Error("too many tools");
@@ -208,7 +215,7 @@ function parseRun(raw: Record<string, unknown>): RunRequest {
 			...(typeof provider.modelName === "string" ? { modelName: provider.modelName.slice(0, 160) } : {}),
 			...(contextWindow !== undefined ? { contextWindow } : {}),
 			...(maxTokens !== undefined ? { maxTokens } : {}),
-			...(provider.reasoning === true ? { reasoning: true } : {}),
+			...(reasoning ? { reasoning: true } : {}),
 			...(temperature !== undefined ? { temperature } : {}),
 		},
 		tools: parsedTools,
@@ -231,7 +238,7 @@ export function parseHostMessage(line: string): HostMessage {
 			return {
 				type: "tool_result",
 				callId: str(raw.callId, "callId", 200),
-				isError: raw.isError === true,
+				isError: bool(raw.isError, "isError"),
 				content: str(raw.content ?? "", "content", EMBEDDED_LIMITS.maxToolResultChars),
 			};
 		case "abort":

@@ -408,6 +408,35 @@ describe("host protocol parsing", () => {
 		expect(() => parseHostMessage('{"type":"nope"}')).toThrow(/unknown/);
 		expect(parseHostMessage('{"type":"abort"}')).toEqual({ type: "abort" });
 	});
+
+	it("validates run and tool flags while preserving their omission defaults", () => {
+		const tool = { name: "read_file", parameters: { type: "object" } };
+		const run = { type: "run", runId: "r", message: "hi", provider, tools: [tool] };
+		const parse = (message: unknown) => parseHostMessage(JSON.stringify(message));
+		const omitted = parse(run);
+		expect(omitted).toMatchObject({ tools: [{ readOnly: false }] });
+		expect(omitted).not.toHaveProperty("subagents");
+		expect(parse({ ...run, subagents: false, tools: [{ ...tool, readOnly: true }] })).toMatchObject({
+			subagents: false,
+			tools: [{ readOnly: true }],
+		});
+		expect(() => parse({ ...run, subagents: "true" })).toThrow(/subagents must be a boolean/);
+		expect(() => parse({ ...run, provider: { ...provider, reasoning: 1 } })).toThrow(
+			/provider\.reasoning must be a boolean/,
+		);
+		expect(() => parse({ ...run, tools: [{ ...tool, readOnly: "true" }] })).toThrow(
+			/tools\[0\]\.readOnly must be a boolean/,
+		);
+	});
+
+	it("requires a boolean result flag so a malformed tool failure cannot look successful", () => {
+		const result = { type: "tool_result", callId: "call", content: "failure" };
+		const parse = (isError: unknown) => parseHostMessage(JSON.stringify({ ...result, isError }));
+		expect(parse(true)).toEqual({ ...result, isError: true });
+		expect(parse(false)).toEqual({ ...result, isError: false });
+		expect(() => parse(undefined)).toThrow(/isError must be a boolean/);
+		expect(() => parse("true")).toThrow(/isError must be a boolean/);
+	});
 });
 
 describe("lfLines", () => {
