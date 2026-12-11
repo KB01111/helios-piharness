@@ -61,7 +61,9 @@ export type FrictionSignalKind =
 	| "high_turn_count"
 	| "user_repetition"
 	| "abandoned_tool_loop"
-	| "slow_run";
+	| "slow_run"
+	| "verifier_revised"
+	| "run_terminated";
 
 export interface FrictionSignal {
 	readonly kind: FrictionSignalKind;
@@ -244,6 +246,7 @@ export interface MemoryService {
 	/**
 	 * Optional: apply streaming utility feedback (`w' = clamp(w + alpha * (rating - w), 0, 1)`)
 	 * to retrieved memories (rating in [0, 1], alpha in (0, 1]). Returns number of rows updated.
+	 * When `options.runId` is supplied, updates are deduplicated and idempotent on task replay.
 	 */
 	applyFeedback?(
 		tenantId: string,
@@ -251,6 +254,7 @@ export interface MemoryService {
 		memoryIds: readonly string[],
 		rating: number,
 		alpha?: number,
+		options?: { readonly conversationId?: string; readonly runId?: string },
 	): Promise<number>;
 
 	/** Optional: record memory retrieval access timestamps/counts for utility tracking. */
@@ -366,6 +370,18 @@ export interface RunTelemetryRecord {
 	readonly createdAt: number;
 }
 
+export interface SkillRunOutcomeRecord {
+	readonly tenantId: string;
+	readonly conversationId: string;
+	readonly runId: string;
+	readonly skillName: string;
+	readonly degraded: boolean;
+	readonly frictionScore: number;
+	readonly reason?: string;
+	readonly durationMs?: number;
+	readonly createdAt: number;
+}
+
 export interface SkillHealthMetric {
 	readonly tenantId: string;
 	readonly name: string;
@@ -378,11 +394,18 @@ export interface SkillHealthMetric {
 	readonly lastUsedAt: number;
 	readonly disabled: boolean;
 	readonly disabledReason?: string;
+	/** Run-level outcome attribution counters (populated for skills tracked via `recordSkillRunOutcome`). */
+	readonly runCalls?: number;
+	readonly runSuccesses?: number;
+	readonly runErrors?: number;
+	readonly runErrorRate?: number;
 }
 
 export interface TelemetryStore {
 	recordToolInvocation(metric: ToolInvocationMetric): Promise<void>;
 	recordRunTelemetry(record: RunTelemetryRecord): Promise<void>;
+	/** Optional: record idempotent run-level outcome attribution for an active/loaded skill. */
+	recordSkillRunOutcome?(outcome: SkillRunOutcomeRecord): Promise<void>;
 	listToolInvocations(tenantId: string, limit?: number): Promise<ToolInvocationMetric[]>;
 	getRecentToolSequences(tenantId: string, userId?: string, limit?: number): Promise<string[][]>;
 	getSkillMetrics(tenantId: string, kind?: "tool" | "skill"): Promise<SkillHealthMetric[]>;

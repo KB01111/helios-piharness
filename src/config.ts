@@ -89,6 +89,20 @@ export interface AppConfig {
 	readonly improvementToolErrorTolerance: number;
 	/** EVALS_DIR: eval set root; cases live in `<dir>/cases/*.json`, the CI baseline in `<dir>/baseline.json` (default `./evals`). */
 	readonly evalsDir: string;
+	/** EVAL_HARVEST_MIN_FRICTION: minimum friction score for automated episode-to-eval harvesting (default 3). */
+	readonly evalHarvestMinFriction: number;
+	/** IMPROVEMENT_SCHEDULER_ENABLED: enable autonomous periodic self-improvement sweeps (default false). */
+	readonly improvementSchedulerEnabled: boolean;
+	/** IMPROVEMENT_SCHEDULER_INTERVAL_MS: sweep interval for autonomous self-improvement (default 600000ms / 10m). */
+	readonly improvementSchedulerIntervalMs: number;
+	/** IMPROVEMENT_MIN_NEW_EPISODES: high-friction episodes/staged evals required before triggering a run (default 5). */
+	readonly improvementMinNewEpisodes: number;
+	/** IMPROVEMENT_DAILY_MAX_COST_USD: dedicated daily USD cap for autonomous improvement runs (0 = unlimited). */
+	readonly improvementDailyMaxCostUsd: number;
+	/** IMPROVEMENT_AUTO_PROMOTE_MODE: `"manual"` (default) or `"low_risk_auto"` (canary-monitored skill-draft/tool-guidance). */
+	readonly improvementAutoPromoteMode: "manual" | "low_risk_auto";
+	/** IMPROVEMENT_CANARY_RUNS: number of live runs monitored for canary rollback after low_risk_auto activation (default 10). */
+	readonly improvementCanaryRuns: number;
 	// ── Security & Permission Policy ──
 	/** SECRET_REDACTION_ENABLED: scan and redact secrets/credentials in tool outputs before artifacts & LLM context (default true). */
 	readonly secretRedactionEnabled: boolean;
@@ -144,6 +158,10 @@ export interface AppConfig {
 	readonly retentionBudgetDailyDays: number;
 	/** RETENTION_ARTIFACT_DAYS: offloaded tool-output artifacts incl. files; opt-in because transcripts hold recall handles (default 0). */
 	readonly retentionArtifactDays: number;
+	/** RETENTION_TOOL_IDEMPOTENCY_DAYS: `tool_idempotency_ledger` retention window (default 7). */
+	readonly retentionToolIdempotencyDays: number;
+	/** RETENTION_STAGED_EVAL_DAYS: stale `<evalsDir>/staged/*.json` retention window (default 30). */
+	readonly retentionStagedEvalDays: number;
 	// ── Embeddings (hybrid memory retrieval) ──
 	/**
 	 * EMBEDDINGS_URL: OpenAI-compatible embeddings base URL incl. `/v1` — the Helios embedding server
@@ -355,6 +373,14 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		improvementProbeSamples: parsePositiveInt(env.IMPROVEMENT_PROBE_SAMPLES, 1),
 		improvementToolErrorTolerance: parseNonNegativeNumber(env.IMPROVEMENT_TOOL_ERROR_TOLERANCE, 0.05),
 		evalsDir: path.resolve(env.EVALS_DIR ?? "./evals"),
+		evalHarvestMinFriction: parsePositiveInt(env.EVAL_HARVEST_MIN_FRICTION, 3),
+		improvementSchedulerEnabled: parseBoolean(env.IMPROVEMENT_SCHEDULER_ENABLED, false),
+		improvementSchedulerIntervalMs: parseTimerIntAllowZero(env.IMPROVEMENT_SCHEDULER_INTERVAL_MS, 600_000),
+		improvementMinNewEpisodes: parsePositiveInt(env.IMPROVEMENT_MIN_NEW_EPISODES, 5),
+		improvementDailyMaxCostUsd: parseBudgetLimit("IMPROVEMENT_DAILY_MAX_COST_USD", env.IMPROVEMENT_DAILY_MAX_COST_USD, false),
+		improvementAutoPromoteMode:
+			env.IMPROVEMENT_AUTO_PROMOTE_MODE?.trim().toLowerCase() === "low_risk_auto" ? "low_risk_auto" : "manual",
+		improvementCanaryRuns: parsePositiveInt(env.IMPROVEMENT_CANARY_RUNS, 10),
 		secretRedactionEnabled: parseBoolean(env.SECRET_REDACTION_ENABLED, true),
 		toolApprovalRequired: parseStringList(env.TOOL_APPROVAL_REQUIRED),
 		toolDenied: parseStringList(env.TOOL_DENIED),
@@ -382,6 +408,14 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		retentionBudgetEventDays: parseNonNegativeInt(env.RETENTION_BUDGET_EVENT_DAYS, DEFAULT_RETENTION_POLICY.budgetEventDays),
 		retentionBudgetDailyDays: parseNonNegativeInt(env.RETENTION_BUDGET_DAILY_DAYS, DEFAULT_RETENTION_POLICY.budgetDailyDays),
 		retentionArtifactDays: parseNonNegativeInt(env.RETENTION_ARTIFACT_DAYS, DEFAULT_RETENTION_POLICY.artifactDays),
+		retentionToolIdempotencyDays: parseNonNegativeInt(
+			env.RETENTION_TOOL_IDEMPOTENCY_DAYS,
+			DEFAULT_RETENTION_POLICY.toolIdempotencyDays,
+		),
+		retentionStagedEvalDays: parseNonNegativeInt(
+			env.RETENTION_STAGED_EVAL_DAYS,
+			DEFAULT_RETENTION_POLICY.stagedEvalDays,
+		),
 		embeddingsUrl: env.EMBEDDINGS_URL?.trim() || undefined,
 		embeddingsApiKey:
 			env.EMBEDDINGS_API_KEY?.trim() ||
@@ -451,6 +485,13 @@ function parseTimerInt(raw: string | undefined, fallback: number): number {
 	if (raw === undefined || raw.trim() === "") return fallback;
 	const parsed = Number.parseInt(raw, 10);
 	return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_NODE_TIMER_MS ? parsed : fallback;
+}
+
+/** Like `parseTimerInt`, but `0` is a valid value (disabled) instead of falling back to the default. */
+function parseTimerIntAllowZero(raw: string | undefined, fallback: number): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_NODE_TIMER_MS ? parsed : fallback;
 }
 
 function parseStringList(raw: string | undefined): string[] {

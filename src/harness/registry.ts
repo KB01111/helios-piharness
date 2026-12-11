@@ -161,6 +161,46 @@ export class HarnessRegistryManager {
 			.map((m) => m.definition.name);
 	}
 
+	/** Returns true when a registered tool is explicitly marked `replay: "unsafe"`. */
+	isUnsafeReplayTool(toolName: string): boolean {
+		for (const managed of this.toolPacks.values()) {
+			const match = managed.definition.tools.find((t) => t.name === toolName);
+			if (match) return match.replay === "unsafe";
+		}
+		for (const ext of this.coreExtensions.values()) {
+			const match = ext.tools?.find((t) => t.name === toolName);
+			if (match) return match.replay === "unsafe";
+		}
+		return false;
+	}
+
+	/**
+	 * Applies per-tool usage guidance overrides (from approved `tool-guidance` improvements)
+	 * by appending guidance to matching tool descriptions and hot-replacing their ToolPack extension.
+	 * Preserves exact install order and does not touch security/RBAC/guardrails.
+	 */
+	applyToolGuidanceOverrides(guidanceByTool: ReadonlyMap<string, string>): void {
+		for (const managed of this.toolPacks.values()) {
+			let changed = false;
+			const updatedTools = managed.definition.tools.map((tool) => {
+				const extra = guidanceByTool.get(tool.name)?.trim();
+				const baseDescription = tool.description;
+				const nextDescription = extra ? `${baseDescription}\n\nGuidance: ${extra}` : baseDescription;
+				if (nextDescription !== (managed.extension.tools?.find((t) => t.name === tool.name)?.description ?? baseDescription)) {
+					changed = true;
+				}
+				return extra ? { ...tool, description: nextDescription } : tool;
+			});
+			if (!changed) continue;
+			const nextExt = defineExtension({
+				name: managed.extension.name,
+				namespace: managed.extension.namespace,
+				tools: updatedTools,
+			});
+			this.replaceExtension(nextExt);
+		}
+	}
+
 	resolveConversationExtensionSelection(
 		enabledToolPacks?: readonly string[],
 		allowedMcpServers?: readonly string[] | null,

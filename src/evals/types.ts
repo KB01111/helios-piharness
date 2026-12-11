@@ -18,6 +18,12 @@ export interface EvalCase {
 	readonly name: string;
 	readonly split: EvalSplit;
 	readonly tenant: TenantContext;
+	/**
+	 * Cross-tenant visibility. `undefined` means private (only the owning tenant may replay
+	 * the case); `"shared"` marks a committed fixture any tenant may replay. Harvested cases
+	 * are private by default and stay private on promotion.
+	 */
+	readonly visibility?: "private" | "shared";
 	/** Optional seed turns executed on a base conversation before forking. */
 	readonly seedTurns?: readonly EvalSeedTurn[];
 	/** Prompt evaluated on the forked branch. */
@@ -28,6 +34,8 @@ export interface EvalCase {
 	readonly expectedSubstrings?: readonly string[];
 	readonly forbiddenSubstrings?: readonly string[];
 	readonly expectedToolNames?: readonly string[];
+	/** Optional behavioral rubric for open-world / harvested cases that lack exact expectedSubstrings. */
+	readonly rubric?: string;
 	readonly maxTurns?: number;
 	readonly maxLatencyMs?: number;
 }
@@ -40,9 +48,16 @@ export interface EvalCaseResult {
 	readonly answerText: string;
 	readonly latencyMs: number;
 	readonly toolCalls: readonly string[];
+	/** Names of skills successfully loaded via `skill_read` during the case (parsed from tool-result output). */
+	readonly skillsRead?: readonly string[];
 	readonly toolErrors: number;
 	readonly safetyViolations: number;
 	readonly failures: readonly string[];
+	/** Optional behavioral-contrast rubric judge score in [0, 1] for open-world cases. */
+	readonly judgeScore?: number;
+	readonly judgeReason?: string;
+	/** Assistant turn count observed in this case. */
+	readonly turnCount?: number;
 }
 
 export interface ParetoMetrics {

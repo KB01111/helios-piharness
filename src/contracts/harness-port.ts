@@ -246,6 +246,51 @@ export interface WatchConversationOptions {
 	readonly maxQueueSize?: number;
 }
 
+export interface SpeculativeCandidate {
+	readonly id?: string;
+	readonly prompt: string;
+	readonly instructions?: string;
+	readonly model?: ModelSpec;
+	readonly maxTurns?: number;
+	readonly enabledToolPacks?: readonly string[];
+}
+
+export interface SpeculativeBranchOutcome {
+	readonly candidateId: string;
+	readonly conversationId: string;
+	readonly submission: SettledSubmission;
+	readonly score: number;
+	readonly toolCalls: readonly string[];
+	readonly toolErrors: number;
+	readonly toolErrorRate: number;
+	readonly verifierPassed: boolean;
+	readonly verifierRevisions: number;
+	readonly promoted: boolean;
+}
+
+export interface SpeculateConversationOptions {
+	readonly candidates: readonly SpeculativeCandidate[];
+	/** Entry id to fork from; defaults to the conversation's current head (last) entry. */
+	readonly atEntryId?: string;
+	/** Max concurrent speculative branches running in parallel (default 3). */
+	readonly concurrency?: number;
+	/** Optional custom evaluator returning a numeric score (higher is better). */
+	readonly evaluator?: (outcome: Omit<SpeculativeBranchOutcome, "score" | "promoted">) => number | Promise<number>;
+	/** When true, commit/promote the winning branch's final result onto the base conversation. Default false. */
+	readonly promoteWinner?: boolean;
+	/** Optional caller tenant context for ownership checks. */
+	readonly tenant?: TenantContext;
+	readonly signal?: AbortSignal;
+}
+
+export interface SpeculateConversationResult {
+	readonly baseConversationId: string;
+	readonly forkEntryId: string;
+	readonly winner?: SpeculativeBranchOutcome;
+	readonly branches: readonly SpeculativeBranchOutcome[];
+	readonly promotedEntryId?: string;
+}
+
 export interface HarnessPort {
 	createConversation(input: CreateConversationInput): Promise<ConversationInfo>;
 	getConversation(conversationId: string): Promise<ConversationInfo | undefined>;
@@ -270,6 +315,16 @@ export interface HarnessPort {
 		atEntryId: string,
 		overrides?: Partial<CreateConversationInput>,
 	): Promise<ConversationInfo>;
+
+	/**
+	 * Speculative branch-and-verify execution: forks N isolated branches from the current head
+	 * (or `atEntryId`), runs candidates in parallel bounded by `concurrency`, scores each leaf,
+	 * tags losing forks for friction mining, and optionally promotes the winning branch's result.
+	 */
+	speculateConversation(
+		conversationId: string,
+		options: SpeculateConversationOptions,
+	): Promise<SpeculateConversationResult>;
 
 	submit(input: SubmitMessageInput): Promise<SubmissionHandle>;
 	waitSubmission(submissionId: string, signal?: AbortSignal): Promise<SettledSubmission>;

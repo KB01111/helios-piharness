@@ -22,6 +22,7 @@
     "eval": "tsx src/evals/cli.ts",
     "eval:baseline": "tsx src/evals/cli.ts --update-baseline",
     "eval:live": "tsx src/evals/cli.ts --live",
+    "cli": "tsx src/cli.ts",
     "bench:memory": "tsx benchmarks/run-memory-bench.ts",
     "embed:server": "tsx src/embeddings/main.ts",
     "embed:server:npu": "tsx src/embeddings/main.ts --profile npu --npu-autostart",

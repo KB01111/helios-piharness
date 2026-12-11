@@ -12,6 +12,10 @@ export interface FrictionAnalysisInput {
 	readonly previousUserMessages?: readonly string[];
 	/** Wall-clock duration of the whole run, when known (else the sum of tool durations is used). */
 	readonly durationMs?: number;
+	/** Number of automated answer-verifier revisions triggered during this run. */
+	readonly verifierRevisions?: number;
+	/** True when the run terminated early or aborted mid-run (`reason === "terminate"`). */
+	readonly terminated?: boolean;
 }
 
 export interface FrictionAnalysisResult {
@@ -313,6 +317,24 @@ export function detectFrictionSignals(input: FrictionAnalysisInput, options?: Fr
 			kind: "slow_run",
 			severity: totalMs >= slowRunMs * 3 ? "medium" : "low",
 			detail: `Run took ${Math.round(totalMs)}ms (threshold ${slowRunMs}ms)`,
+		});
+	}
+
+	// 6. Automated answer verifier revision(s)
+	if (input.verifierRevisions !== undefined && input.verifierRevisions > 0) {
+		signals.push({
+			kind: "verifier_revised",
+			severity: input.verifierRevisions >= 2 ? "high" : "medium",
+			detail: `Answer verifier requested ${input.verifierRevisions} revision(s) during this run`,
+		});
+	}
+
+	// 7. Mid-run termination / abort
+	if (input.terminated === true) {
+		signals.push({
+			kind: "run_terminated",
+			severity: "high",
+			detail: "Run terminated before producing a normal completion answer",
 		});
 	}
 

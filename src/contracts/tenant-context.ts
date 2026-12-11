@@ -63,8 +63,10 @@ export const READONLY_DEVOPS_PERMISSIONS = ["devops:read", "github:read", "dokpl
 export const ADMIN_PERMISSIONS = {
 	toolPacks: "admin:tool-packs",
 	usage: "admin:usage",
-	/** Run the self-improvement loop and approve, reject or roll back its prompt changes. */
+	/** Run the self-improvement loop and approve, reject or roll back its changes. */
 	improvements: "admin:improvements",
+	/** Inspect Skill Dojo health, re-enable disabled skills, and promote/reject proposed skills. */
+	skills: "admin:skills",
 	/** Lets a caller read/act on other users' conversations inside the same tenant. */
 	conversations: "admin:conversations",
 	/** Lets a caller inspect the permission audit log for their tenant. */
