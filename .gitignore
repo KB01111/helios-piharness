@@ -13,3 +13,4 @@ data/
 coverage/
 .swarm/
 .vitest/
+evals/staged/

@@ -391,6 +391,75 @@ const MIGRATIONS: readonly Migration[] = [
 				ON personal_reminders (tenant_id, user_id, status, due_at);
 		`,
 	},
+	{
+		version: 7,
+		name: "autonomous_harness_idempotency_feedback_and_lessons",
+		sql: `
+			-- Idempotent replay ledger for run-level streaming memory utility feedback.
+			CREATE TABLE IF NOT EXISTS memory_feedback_runs (
+				tenant_id TEXT NOT NULL,
+				user_id TEXT NOT NULL,
+				conversation_id TEXT NOT NULL,
+				run_id TEXT NOT NULL,
+				rating REAL NOT NULL,
+				memory_ids_json TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (tenant_id, user_id, conversation_id, run_id)
+			);
+
+			-- Run-level skill outcome attribution (distinct from raw skill_read I/O errors).
+			CREATE TABLE IF NOT EXISTS skill_run_outcomes (
+				tenant_id TEXT NOT NULL,
+				conversation_id TEXT NOT NULL,
+				run_id TEXT NOT NULL,
+				skill_name TEXT NOT NULL,
+				degraded INTEGER NOT NULL DEFAULT 0,
+				friction_score REAL NOT NULL DEFAULT 0,
+				reason TEXT,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (tenant_id, conversation_id, run_id, skill_name)
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_skill_run_outcomes_scope
+				ON skill_run_outcomes (tenant_id, skill_name, created_at);
+
+			-- Generic tool-execution idempotency ledger for unsafe mutating tools.
+			CREATE TABLE IF NOT EXISTS tool_idempotency_ledger (
+				tenant_id TEXT NOT NULL,
+				conversation_id TEXT NOT NULL,
+				call_id TEXT NOT NULL,
+				tool_name TEXT NOT NULL,
+				args_hash TEXT NOT NULL,
+				status TEXT NOT NULL,
+				result_json TEXT,
+				created_at INTEGER NOT NULL,
+				expires_at INTEGER NOT NULL,
+				PRIMARY KEY (tenant_id, conversation_id, call_id, tool_name, args_hash)
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_tool_idempotency_expires
+				ON tool_idempotency_ledger (expires_at);
+			CREATE INDEX IF NOT EXISTS idx_tool_idempotency_created
+				ON tool_idempotency_ledger (created_at);
+
+			-- Persistent Harnessing-level lesson ledger distilled from accepted wins and reverted/failed experiments.
+			CREATE TABLE IF NOT EXISTS improvement_lessons (
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				target TEXT NOT NULL,
+				failure_pattern TEXT NOT NULL,
+				lesson TEXT NOT NULL,
+				evidence_sim_ids_json TEXT NOT NULL DEFAULT '[]',
+				win_count INTEGER NOT NULL DEFAULT 0,
+				reversion_count INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_improvement_lessons_scope
+				ON improvement_lessons (tenant_id, target, win_count DESC, updated_at DESC);
+		`,
+	},
 ];
 
 /**

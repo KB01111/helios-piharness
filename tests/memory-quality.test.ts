@@ -731,6 +731,10 @@ describe("C. Retrieval quality", () => {
 				 DROP TABLE personal_tasks;
 				 DROP TABLE personal_notes;
 				 DROP TABLE personal_reminders;
+				 DROP TABLE memory_feedback_runs;
+				 DROP TABLE skill_run_outcomes;
+				 DROP TABLE tool_idempotency_ledger;
+				 DROP TABLE improvement_lessons;
 				 DELETE FROM app_migrations WHERE version >= 2;`,
 			);
 			raw.close();
@@ -738,7 +742,7 @@ describe("C. Retrieval quality", () => {
 			const upgraded = AppDatabase.open({ dbPath });
 			try {
 				const versions = (upgraded.db.prepare("SELECT version FROM app_migrations ORDER BY version").all() as Array<{ version: number }>).map((r) => r.version);
-				expect(versions).toEqual([1, 2, 3, 4, 5, 6]);
+				expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7]);
 				const svc = new SqliteMemoryService(upgraded);
 				expect((await svc.search(T, U, "migration"))[0]?.memory.key).toBe("user.keep");
 			} finally {

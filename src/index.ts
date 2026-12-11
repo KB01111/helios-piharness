@@ -31,6 +31,7 @@ import type {
 	PendingEpisodeScope,
 	RunTelemetryRecord,
 	SkillHealthMetric,
+	SkillRunOutcomeRecord,
 	TelemetryStore,
 	ToolInvocationMetric,
 	ToolTraceItem,
@@ -49,6 +50,10 @@ import type {
 	SideQuestionAnswer,
 	SignalDeliveryInput,
 	SignalDeliveryResult,
+	SpeculateConversationOptions,
+	SpeculateConversationResult,
+	SpeculativeBranchOutcome,
+	SpeculativeCandidate,
 	SubmissionHandle,
 	SubmitMessageInput,
 	TaskSettlementView,
@@ -58,7 +63,7 @@ import type {
 	UsageBucketView,
 	UsageSummaryView,
 } from "./contracts/harness-port.js";
-import { DEFAULT_PERMISSIONS, hasPermission, validateTenantContext, type TenantContext } from "./contracts/tenant-context.js";
+import { ADMIN_PERMISSIONS, DEFAULT_PERMISSIONS, hasPermission, validateTenantContext, type TenantContext } from "./contracts/tenant-context.js";
 import { ReplayEvalRunner, type EvalSuiteResult } from "./evals/replay-runner.js";
 import {
 	aggregateParetoMetrics,
@@ -70,7 +75,7 @@ import {
 	type ParetoComparison,
 	type ParetoMetrics,
 } from "./evals/types.js";
-import { createCaptureTelemetryExtension } from "./extensions/capture-telemetry.ext.js";
+import { computeRunOutcomeRating, createCaptureTelemetryExtension } from "./extensions/capture-telemetry.ext.js";
 import {
 	buildEvalCaseFromTranscript,
 	checkAgainstBaseline,
@@ -84,19 +89,57 @@ import {
 	type RegressionReport,
 } from "./evals/eval-set.js";
 import {
+	deleteStagedEval,
+	FrictionEvalHarvester,
+	getStagedEval,
+	listStagedEvals,
+	normalizePromptHash,
+	promoteStagedEval,
+	STAGED_EVALS_DIRNAME,
+	type FrictionEvalHarvesterOptions,
+	type HarvestReport,
+	type StagedEvalMetadata,
+	type StagedEvalRecord,
+} from "./evals/harvester.js";
+import {
 	ADDENDUM_LIMITS,
 	composePrompt,
 	evaluateGate,
+	IMPROVEMENT_TARGETS,
 	lintAddendum,
 	type CandidateDraft,
+	type CandidateScope,
 	type GateOptions,
 	type GateVerdict,
+	type ImprovementTarget,
+	type LintAddendumOptions,
 } from "./learning/self-improve/candidate.js";
-import { ImprovementError, ImprovementStore, type ImprovementRecord } from "./learning/self-improve/improvement-store.js";
+import {
+	buildTrajectoryContrasts,
+	ContrastiveComposer,
+	deterministicDeduplicatedMerge,
+	type ComposedCandidate,
+	type SurvivingCandidate,
+	type TrajectoryContrast,
+} from "./learning/self-improve/composer.js";
+import {
+	ImprovementError,
+	ImprovementStore,
+	type CanaryMonitorState,
+	type ImprovementRecord,
+	type ImprovementStatus,
+} from "./learning/self-improve/improvement-store.js";
+import { LessonLedger, type ImprovementLesson, type RecordLessonInput } from "./learning/self-improve/lesson-ledger.js";
 import { FastModelProposer, StaticProposer } from "./learning/self-improve/llm-proposer.js";
-import { ImprovementService } from "./learning/self-improve/service.js";
-import { SelfImprover, type CandidateProposer, type ImprovementRunReport } from "./learning/self-improve/self-improver.js";
-import { createVerifierExtension } from "./extensions/verifier.ext.js";
+import { ImprovementService, type RunImprovementOptions } from "./learning/self-improve/service.js";
+import {
+	SelfImprover,
+	type CandidateProposer,
+	type ImprovementRunMode,
+	type ImprovementRunReport,
+	type ProbeSurfaceOverride,
+} from "./learning/self-improve/self-improver.js";
+import { composeVerifierPrompt, createVerifierExtension } from "./extensions/verifier.ext.js";
 import { createLogger, serializeError } from "./logger.js";
 import { RetentionService, type RetentionServiceOptions } from "./runtime/retention.js";
 import { createContextPrunerExtension, pruneMessagesForContext, type PruneContextResult } from "./extensions/context-pruner.ext.js";
@@ -151,6 +194,24 @@ import {
 	type SecretRedactionOptions,
 	type SecretRedactionResult,
 } from "./security/secret-redactor.js";
+import {
+	canonicalJson,
+	hashToolArgs,
+	ToolIdempotencyLedger,
+	type ToolIdempotencyClaimResult,
+	type ToolIdempotencyKey,
+	type ToolIdempotencyLedgerOptions,
+	type ToolIdempotencyRecord,
+	type ToolIdempotencyStatus,
+} from "./security/tool-idempotency.js";
+import {
+	buildFrozenCoreMemoryPatch,
+	buildFrozenSkillsIndexPatch,
+	refreshFrozenCoreMemory,
+	refreshFrozenSkillsIndex,
+	type FrozenCoreMemoryPatch,
+	type FrozenSkillsIndexPatch,
+} from "./harness/app-documents.js";
 import {
 	createSubagentToolPack,
 	narrowSubagentPermissions,
@@ -298,12 +359,22 @@ import {
 	type SleepTickReport,
 } from "./runtime/sleep-scheduler.js";
 import {
+	ImprovementScheduler,
+	type CanaryRollbackAlert,
+	type ImprovementAutoPromoteMode,
+	type ImprovementSchedulerOptions,
+	type ImprovementSchedulerStatus,
+	type ImprovementTickReport,
+} from "./runtime/improvement-scheduler.js";
+import {
+	gateProposedSkillWithEval,
 	listProposedSkills,
 	promoteProposedSkill,
 	PROPOSED_SKILLS_DIRNAME,
 	proposeSkillDrafts,
 	rejectProposedSkill,
 	sanitizeSkillName,
+	type SkillEvalGateResult,
 } from "./learning/skill-promotion.js";
 import { createArtifactToolPack } from "./tools/artifact.tools.js";
 import {
@@ -379,7 +450,24 @@ export interface BootstrapHarnessOptions {
 	 * Gated self-improvement loop. `false` disables it (used by the isolated probe harnesses it spawns itself).
 	 * `proposer` overrides the default fast-model proposer; `gate` tunes the acceptance gate.
 	 */
-	readonly improvements?: false | { readonly proposer?: CandidateProposer; readonly gate?: GateOptions; readonly maxCandidates?: number; readonly samples?: number };
+	readonly improvements?:
+		| false
+		| {
+				readonly proposer?: CandidateProposer;
+				readonly composer?: ContrastiveComposer;
+				readonly gate?: GateOptions;
+				readonly maxCandidates?: number;
+				readonly samples?: number;
+		  };
+	/** Autonomous periodic self-improvement scheduler overrides. `false` disables it. */
+	readonly improvementScheduler?:
+		| false
+		| Partial<Omit<ImprovementSchedulerOptions, "appDb" | "improvements" | "evalsDir">>;
+	/** Optional surface overrides used internally by isolated self-improvement probe harnesses. */
+	readonly probeSurfaceOverrides?: {
+		readonly toolGuidance?: ReadonlyMap<string, string>;
+		readonly verifierRubrics?: readonly string[];
+	};
 	/**
 	 * Default behaviour of the offline TestModel when no scripted turn is queued. Lets deterministic tests make the
 	 * "model" react to its system prompt (also inherited by self-improvement probe harnesses).
@@ -482,12 +570,20 @@ export interface BootstrappedHarness {
 	readonly retention?: RetentionService;
 	/** Codemode sandbox handle; undefined when `CODEMODE_ENABLED=false`. */
 	readonly codemode?: CodemodeHandle;
-	/** Gated prompt self-improvement (propose/probe/compose, human approval). Undefined for isolated probe harnesses. */
+	/** Gated self-improvement service (propose/probe/contrastive-compose, approval & canary rollback). Undefined for isolated probe harnesses. */
 	readonly improvements?: ImprovementService;
+	/** Persistent Harnessing-level LessonLedger. */
+	readonly lessonLedger: LessonLedger;
+	/** Automated Friction-to-Eval harvester. */
+	readonly evalHarvester: FrictionEvalHarvester;
+	/** Autonomous improvement scheduler (undefined when `improvements: false`). */
+	readonly improvementScheduler?: ImprovementScheduler;
 	/** JSONL span exporter when `TRACE_EXPORT_PATH` is set. */
 	readonly traceExporter?: JsonlTraceExporter;
 	/** SQLite-backed permission audit log & pending tool-gate approvals store. */
 	readonly permissionAuditStore: PermissionAuditStore;
+	/** Generic SQLite tool-execution idempotency ledger for unsafe mutating tools. */
+	readonly toolIdempotencyLedger: ToolIdempotencyLedger;
 	/** Lazy MCP server registry (servers configured via `MCP_SERVERS` or `options.mcpServers`). */
 	readonly mcpRegistry: McpRegistry;
 	close(): Promise<void>;
@@ -570,10 +666,12 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		staleSkillDays: options.capabilities?.staleSkillDays ?? config.staleSkillDays,
 	};
 
-	const skillForge = new SkillForge();
-	const skillDojo = new SkillDojo(capabilities.telemetry, { staleSkillDays: capabilities.staleSkillDays });
 	const simLog = new SimLog(appDb, { now });
+	const lessonLedger = new LessonLedger(appDb, { now });
+	const skillForge = new SkillForge();
+	const skillDojo = new SkillDojo(capabilities.telemetry, { staleSkillDays: capabilities.staleSkillDays, simLog });
 	const permissionAuditStore = new PermissionAuditStore(appDb.db, { now });
+	const toolIdempotencyLedger = new ToolIdempotencyLedger(appDb.db, { now });
 	const personalStore = options.personalStore ?? new SqlitePersonalStore(appDb.db, { now });
 	const mcpRegistry = new McpRegistry({
 		now,
@@ -699,6 +797,8 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 			readOnlyTools: options.security?.readOnlyTools,
 			isReadOnlyTool: (toolName) => mcpRegistry.isToolReadOnly(toolName),
 			isReadOnlyProfile: (profileName) => profileRegistry.isReadOnlyProfile(profileName),
+			idempotencyLedger: toolIdempotencyLedger,
+			isUnsafeReplayTool: (toolName) => registryManager.isUnsafeReplayTool(toolName),
 		}),
 	);
 	// Budget enforcement runs right after the guard: it vetoes a generation (via the gated Models below)
@@ -735,12 +835,24 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		);
 	}
 	registryManager.installCoreExtension(createCaptureTelemetryExtension(capabilities));
+	let getTranscriptForHarvester: ((conversationId: string) => Promise<readonly TranscriptEntryView[]>) | undefined;
+	const evalHarvester = new FrictionEvalHarvester({
+		evalsDir: config.evalsDir,
+		memory: capabilities.memory,
+		appDb,
+		minFrictionScore: config.evalHarvestMinFriction,
+		now,
+		getTranscript: async (conversationId) => (getTranscriptForHarvester ? getTranscriptForHarvester(conversationId) : []),
+	});
+	const attachSleepHarvester =
+		options.improvements !== false && (config.appDbPath !== ":memory:" || options.config?.evalsDir !== undefined);
 	const sleepCycle = createSleepCycleExtension({
 		capabilities,
 		consolidationGates: options.consolidationGates,
 		skillForge,
 		skillDojo,
 		simLog,
+		harvester: attachSleepHarvester ? evalHarvester : undefined,
 		consolidationRetry: options.consolidationRetry,
 	});
 	registryManager.installCoreExtension(sleepCycle.extension);
@@ -762,12 +874,16 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		: undefined;
 	if (codemode) registryManager.installCoreExtension(codemode.extension);
 	// The verifier gates every answer, so it is installed last: its onYield task runs after all other hooks.
+	const initialVerifierRubrics =
+		options.probeSurfaceOverrides?.verifierRubrics ??
+		(options.applyActiveImprovements === false ? [] : improvementStore.activeVerifierRubrics());
 	if (config.verifierEnabled) {
 		registryManager.installCoreExtension(
 			createVerifierExtension({
 				fastModel: capabilities.fastModel,
 				maxRevisions: config.verifierMaxRevisions,
 				minAnswerCharsWithoutTools: config.verifierMinAnswerChars,
+				...(initialVerifierRubrics.length > 0 ? { rubricAddenda: initialVerifierRubrics } : {}),
 			}),
 		);
 	}
@@ -865,6 +981,14 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		);
 	}
 
+	// Apply active per-tool guidance overrides (preserving deterministic extension order)
+	const initialToolGuidance =
+		options.probeSurfaceOverrides?.toolGuidance ??
+		(options.applyActiveImprovements === false ? new Map<string, string>() : improvementStore.activeToolGuidance());
+	if (initialToolGuidance.size > 0) {
+		registryManager.applyToolGuidanceOverrides(initialToolGuidance);
+	}
+
 	const wakeScheduler = options.wakeScheduler ?? new NodeWakeScheduler({ now });
 
 	const traceExporter =
@@ -921,6 +1045,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 			appDb.close();
 		},
 	});
+	getTranscriptForHarvester = (conversationId) => conversationSvc.getTranscript(conversationId);
 
 	const schedulerOverrides = options.sleepCycleScheduler === false ? undefined : options.sleepCycleScheduler;
 	const sleepCycleScheduler = new SleepCycleScheduler({
@@ -939,6 +1064,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		const retentionLogger = createLogger({ base: { component: "retention" } });
 		retention = new RetentionService({
 			appDb,
+			evalsDir: config.evalsDir,
 			now,
 			intervalMs: config.retentionIntervalMs,
 			...options.retention,
@@ -949,6 +1075,8 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 				budgetEventDays: config.retentionBudgetEventDays,
 				budgetDailyDays: config.retentionBudgetDailyDays,
 				artifactDays: config.retentionArtifactDays,
+				toolIdempotencyDays: config.retentionToolIdempotencyDays,
+				stagedEvalDays: config.retentionStagedEvalDays,
 				// Field-by-field: a partial override must not reset the other configured windows to defaults.
 				...(options.retention ? options.retention.policy : undefined),
 			},
@@ -966,6 +1094,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 	}
 
 	let improvements: ImprovementService | undefined;
+	let improvementScheduler: ImprovementScheduler | undefined;
 	if (options.improvements !== false) {
 		const improvementOptions = options.improvements ?? {};
 		const proposer =
@@ -973,13 +1102,27 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 			(capabilities.fastModel
 				? new FastModelProposer(capabilities.fastModel)
 				: { propose: async () => [] });
+		const composer = improvementOptions.composer ?? new ContrastiveComposer(capabilities.fastModel);
 		// Probes are fully isolated harnesses (in-memory databases, no scheduler, no nested loop) over the same models.
-		const probeFactory = async (systemPrompt: string) => {
+		const probeFactory = async (systemPrompt: string, surface?: ProbeSurfaceOverride) => {
+			const toolGuidance = new Map(improvementStore.activeToolGuidance());
+			const verifierRubrics = [...improvementStore.activeVerifierRubrics()];
+			if (surface?.target === "tool-guidance" && surface.toolName) {
+				const prev = toolGuidance.get(surface.toolName);
+				toolGuidance.set(surface.toolName, prev ? `${prev}\n${surface.addendum}` : surface.addendum);
+			} else if (surface?.target === "verifier-rubric") {
+				verifierRubrics.push(surface.addendum);
+			}
 			const probe = await bootstrapHarness({
 				...options,
 				improvements: false,
+				improvementScheduler: false,
 				applyActiveImprovements: false,
 				staticSystemPrompt: systemPrompt,
+				probeSurfaceOverrides: {
+					...(toolGuidance.size > 0 ? { toolGuidance } : {}),
+					...(verifierRubrics.length > 0 ? { verifierRubrics } : {}),
+				},
 				sleepCycleScheduler: false,
 				retention: false,
 				autoResume: false,
@@ -994,31 +1137,92 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 					piDbPath: ":memory:",
 					appDbPath: ":memory:",
 					sleepCycleSchedulerEnabled: false,
+					improvementSchedulerEnabled: false,
 					improvementsDir: config.improvementsDir,
 				},
 			});
 			return {
-				runner: new ReplayEvalRunner({ harness: probe.harness, testModel: probe.testModel }),
+				runner: new ReplayEvalRunner({
+					harness: probe.harness,
+					testModel: probe.testModel,
+					...(config.useMockModels ? {} : { judge: capabilities.fastModel }),
+				}),
 				close: () => probe.close(),
 			};
 		};
 		improvements = new ImprovementService({
 			store: improvementStore,
 			simLog,
+			lessonLedger,
 			evalsDir: config.evalsDir,
 			basePrompt,
 			applyPrompt: (prompt) => registryManager.replaceExtension(createCorePromptExtension({ staticSystemPrompt: prompt })),
+			applyToolGuidance: (guidanceByTool) => registryManager.applyToolGuidanceOverrides(guidanceByTool),
+			applyVerifierRubric: (rubrics) => {
+				if (!config.verifierEnabled) return;
+				registryManager.replaceExtension(
+					createVerifierExtension({
+						fastModel: capabilities.fastModel,
+						maxRevisions: config.verifierMaxRevisions,
+						minAnswerCharsWithoutTools: config.verifierMinAnswerChars,
+						...(rubrics.length > 0 ? { rubricAddenda: rubrics } : {}),
+					}),
+				);
+			},
+			applySkillDrafts: (records) => {
+				if (records.length === 0) return;
+				for (const rec of records) {
+					if (!rec.skillName) continue;
+					try {
+						proposeSkillDrafts(
+							capabilities.skillsDir,
+							[{ suggestedSkillName: rec.skillName, draftSkillMarkdown: rec.addendum, id: rec.id }],
+							{
+								provenance: {
+									tenantId: rec.tenantId ?? "*",
+									source: `self-improve:${rec.id}`,
+									proposedAt: rec.decidedAt ?? now(),
+								},
+							},
+						);
+					} catch {
+						// Best effort skill draft staging
+					}
+				}
+			},
 			improver: new SelfImprover({
 				store: improvementStore,
 				simLog,
+				lessonLedger,
 				probeFactory,
 				proposer,
+				composer,
+				fastModel: capabilities.fastModel,
 				basePrompt,
 				gate: { toolErrorTolerance: config.improvementToolErrorTolerance, ...improvementOptions.gate },
 				...(improvementOptions.maxCandidates ? { maxCandidates: improvementOptions.maxCandidates } : {}),
 				samples: improvementOptions.samples ?? config.improvementProbeSamples,
 			}),
 		});
+
+		const impSchedOverrides = options.improvementScheduler === false ? undefined : options.improvementScheduler;
+		improvementScheduler = new ImprovementScheduler({
+			appDb,
+			improvements,
+			evalsDir: config.evalsDir,
+			harvester: evalHarvester,
+			budgetStore,
+			enabled: config.improvementSchedulerEnabled && options.improvementScheduler !== false,
+			intervalMs: config.improvementSchedulerIntervalMs,
+			minNewEpisodes: config.improvementMinNewEpisodes,
+			minFrictionScore: config.evalHarvestMinFriction,
+			dailyMaxCostUsd: config.improvementDailyMaxCostUsd,
+			autoPromoteMode: config.improvementAutoPromoteMode,
+			canaryRuns: config.improvementCanaryRuns,
+			now,
+			...impSchedOverrides,
+		});
+		improvementScheduler.start();
 	}
 
 	return {
@@ -1031,6 +1235,8 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		profileRegistry,
 		appDb,
 		simLog,
+		lessonLedger,
+		evalHarvester,
 		skillForge,
 		skillDojo,
 		wakeScheduler,
@@ -1041,10 +1247,17 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		...(retention ? { retention } : {}),
 		...(codemode ? { codemode } : {}),
 		...(improvements ? { improvements } : {}),
+		...(improvementScheduler ? { improvementScheduler } : {}),
 		...(traceExporter ? { traceExporter } : {}),
 		permissionAuditStore,
+		toolIdempotencyLedger,
 		mcpRegistry,
 		close: async () => {
+			improvementScheduler?.dispose();
+			await Promise.race([
+				improvementScheduler?.idle().catch(() => undefined) ?? Promise.resolve(),
+				new Promise<void>((resolve) => setTimeout(resolve, 5_000).unref()),
+			]);
 			sleepCycleScheduler.dispose();
 			// In-flight sleep cycles must settle before the app database closes underneath their marker writes.
 			await Promise.race([
@@ -1072,6 +1285,7 @@ export {
 	type HealthChecker,
 	type HealthCheckerOptions,
 	type HealthCheckResult,
+	type ImprovementHealthSummary,
 	type LivenessReport,
 	type ReadinessReport,
 } from "./health.js";
@@ -1130,6 +1344,7 @@ export {
 	parseModelSpec,
 	type AppConfig,
 	// Contracts
+	ADMIN_PERMISSIONS,
 	DEFAULT_PERMISSIONS,
 	hasPermission,
 	validateTenantContext,
@@ -1162,6 +1377,7 @@ export {
 	type MidTermEpisode,
 	type RunTelemetryRecord,
 	type SkillHealthMetric,
+	type SkillRunOutcomeRecord,
 	type TelemetryStore,
 	type ToolInvocationMetric,
 	type ToolTraceItem,
@@ -1178,6 +1394,10 @@ export {
 	type SideQuestionAnswer,
 	type SignalDeliveryInput,
 	type SignalDeliveryResult,
+	type SpeculateConversationOptions,
+	type SpeculateConversationResult,
+	type SpeculativeBranchOutcome,
+	type SpeculativeCandidate,
 	type SubmissionHandle,
 	type SubmitMessageInput,
 	type TaskSettlementView,
@@ -1206,6 +1426,7 @@ export {
 	SqliteArtifactStore,
 	SqliteTelemetryStore,
 	detectFrictionSignals,
+	computeRunOutcomeRating,
 	type FrictionAnalysisInput,
 	type FrictionAnalysisResult,
 	DEFAULT_CONSOLIDATION_GATES,
@@ -1230,8 +1451,16 @@ export {
 	rejectProposedSkill,
 	listProposedSkills,
 	proposeSkillDrafts,
+	gateProposedSkillWithEval,
 	sanitizeSkillName,
 	PROPOSED_SKILLS_DIRNAME,
+	type SkillEvalGateResult,
+	ImprovementScheduler,
+	type CanaryRollbackAlert,
+	type ImprovementAutoPromoteMode,
+	type ImprovementSchedulerOptions,
+	type ImprovementSchedulerStatus,
+	type ImprovementTickReport,
 	SimLog,
 	type SimLogEntry,
 	type SimLogEntryInput,
@@ -1241,6 +1470,12 @@ export {
 	loadSkillCatalog,
 	formatFrozenSkillsIndex,
 	readSkillBody,
+	buildFrozenCoreMemoryPatch,
+	refreshFrozenCoreMemory,
+	buildFrozenSkillsIndexPatch,
+	refreshFrozenSkillsIndex,
+	type FrozenCoreMemoryPatch,
+	type FrozenSkillsIndexPatch,
 	type SkillFrontmatter,
 	// Domain test double
 	InMemoryDomainStore,
@@ -1258,6 +1493,14 @@ export {
 	type SecretRedactionOptions,
 	type SecretRedactionResult,
 	PermissionAuditStore,
+	ToolIdempotencyLedger,
+	hashToolArgs,
+	canonicalJson,
+	type ToolIdempotencyKey,
+	type ToolIdempotencyStatus,
+	type ToolIdempotencyRecord,
+	type ToolIdempotencyClaimResult,
+	type ToolIdempotencyLedgerOptions,
 	evaluatePermissionPolicy,
 	matchesToolPattern,
 	buildPermissionPolicyFromEnv,
@@ -1356,6 +1599,13 @@ export {
 	type FileSearchToolPackOptions,
 	// Evals & gated self-improvement
 	ReplayEvalRunner,
+	FrictionEvalHarvester,
+	listStagedEvals,
+	getStagedEval,
+	promoteStagedEval,
+	deleteStagedEval,
+	normalizePromptHash,
+	STAGED_EVALS_DIRNAME,
 	loadEvalSet,
 	parseEvalCases,
 	buildEvalCaseFromTranscript,
@@ -1368,18 +1618,41 @@ export {
 	ImprovementService,
 	ImprovementError,
 	SelfImprover,
+	ContrastiveComposer,
+	buildTrajectoryContrasts,
+	deterministicDeduplicatedMerge,
+	LessonLedger,
 	FastModelProposer,
 	StaticProposer,
 	evaluateGate,
 	lintAddendum,
 	composePrompt,
+	composeVerifierPrompt,
 	ADDENDUM_LIMITS,
+	IMPROVEMENT_TARGETS,
+	type FrictionEvalHarvesterOptions,
+	type HarvestReport,
+	type StagedEvalMetadata,
+	type StagedEvalRecord,
 	type EvalBaseline,
 	type RegressionReport,
 	type ImprovementRecord,
+	type ImprovementStatus,
+	type CanaryMonitorState,
+	type ImprovementRunMode,
 	type ImprovementRunReport,
+	type ProbeSurfaceOverride,
+	type RunImprovementOptions,
 	type CandidateDraft,
+	type CandidateScope,
 	type CandidateProposer,
+	type ImprovementTarget,
+	type LintAddendumOptions,
+	type ComposedCandidate,
+	type SurvivingCandidate,
+	type TrajectoryContrast,
+	type ImprovementLesson,
+	type RecordLessonInput,
 	type GateVerdict,
 	aggregateParetoMetrics,
 	comparePareto,

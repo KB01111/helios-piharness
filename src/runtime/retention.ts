@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import type { AppDatabase } from "../memory/db.js";
 
 /**
@@ -24,6 +25,10 @@ export interface RetentionPolicy {
 	readonly budgetDailyDays: number;
 	/** Offloaded tool-output artifacts, including their files on disk. Opt-in. */
 	readonly artifactDays: number;
+	/** `tool_idempotency_ledger` rows past expiry or older than this many days (default 7). */
+	readonly toolIdempotencyDays: number;
+	/** Stale staged eval case JSON files under `<evalsDir>/staged/` older than this many days (default 30; 0 = keep). */
+	readonly stagedEvalDays: number;
 }
 
 export const DEFAULT_RETENTION_POLICY: RetentionPolicy = {
@@ -33,6 +38,8 @@ export const DEFAULT_RETENTION_POLICY: RetentionPolicy = {
 	budgetEventDays: 30,
 	budgetDailyDays: 400,
 	artifactDays: 0,
+	toolIdempotencyDays: 7,
+	stagedEvalDays: 30,
 };
 
 export interface RetentionReport {
@@ -47,6 +54,8 @@ export interface RetentionReport {
 export interface RetentionServiceOptions {
 	readonly appDb: AppDatabase;
 	readonly policy?: Partial<RetentionPolicy>;
+	/** Optional evals root directory (`<evalsDir>/staged/`) for pruning stale staged eval candidates. */
+	readonly evalsDir?: string;
 	/** Sweep interval. `<= 0` disables the periodic timer (`sweepOnce()` still works). Default 6 hours. */
 	readonly intervalMs?: number;
 	/** Rows deleted per statement; keeps each write lock short. Default 1000. */
@@ -84,6 +93,7 @@ function yieldToEventLoop(): Promise<void> {
 export class RetentionService {
 	private readonly appDb: AppDatabase;
 	private readonly policy: RetentionPolicy;
+	private readonly evalsDir: string | undefined;
 	private readonly intervalMs: number;
 	private readonly batchSize: number;
 	private readonly now: () => number;
@@ -96,6 +106,7 @@ export class RetentionService {
 	constructor(options: RetentionServiceOptions) {
 		this.appDb = options.appDb;
 		this.policy = { ...DEFAULT_RETENTION_POLICY, ...options.policy };
+		this.evalsDir = options.evalsDir;
 		this.intervalMs = options.intervalMs ?? DEFAULT_RETENTION_INTERVAL_MS;
 		this.batchSize = Math.max(1, Math.floor(options.batchSize ?? 1000));
 		this.now = options.now ?? (() => Date.now());
@@ -166,6 +177,14 @@ export class RetentionService {
 		if (this.policy.artifactDays > 0) {
 			await run("artifacts", () => this.pruneArtifacts(startedAt - this.policy.artifactDays * DAY_MS));
 		}
+		if (this.policy.toolIdempotencyDays > 0) {
+			await run("tool_idempotency_ledger", () =>
+				this.pruneToolIdempotency(startedAt, startedAt - this.policy.toolIdempotencyDays * DAY_MS),
+			);
+		}
+		if (this.evalsDir && this.policy.stagedEvalDays > 0) {
+			await run("staged_evals", () => this.pruneStagedEvals(startedAt - this.policy.stagedEvalDays * DAY_MS));
+		}
 
 		const totalDeleted = Object.values(deleted).reduce((sum, n) => sum + n, 0);
 		const report: RetentionReport = { startedAt, deleted, totalDeleted, skipped, errors };
@@ -219,6 +238,41 @@ export class RetentionService {
 			// A full batch of undeletable rows must not spin forever on the same rows.
 			return rows.length > 0 && removed === 0 ? 0 : removed;
 		});
+	}
+
+	private async pruneToolIdempotency(nowMs: number, cutoffMs: number): Promise<number | undefined> {
+		if (!this.tableExists("tool_idempotency_ledger")) return undefined;
+		const statement = this.appDb.db.prepare(
+			`DELETE FROM tool_idempotency_ledger
+			 WHERE rowid IN (
+				SELECT rowid FROM tool_idempotency_ledger
+				WHERE expires_at < ? OR created_at < ?
+				LIMIT ?
+			 )`,
+		);
+		return this.drain(() => Number(statement.run(nowMs, cutoffMs, this.batchSize).changes));
+	}
+
+	private async pruneStagedEvals(cutoffMs: number): Promise<number | undefined> {
+		if (!this.evalsDir) return undefined;
+		const stagedDir = path.join(this.evalsDir, "staged");
+		if (!fs.existsSync(stagedDir)) return undefined;
+		let removed = 0;
+		const files = fs.readdirSync(stagedDir).filter((name) => name.endsWith(".json"));
+		for (const file of files) {
+			if (this.disposed) break;
+			const fullPath = path.join(stagedDir, file);
+			try {
+				const stat = fs.statSync(fullPath);
+				if (stat.mtimeMs < cutoffMs) {
+					fs.rmSync(fullPath, { force: true });
+					removed += 1;
+				}
+			} catch (error) {
+				this.onError?.(error);
+			}
+		}
+		return removed;
 	}
 
 	private async drain(step: () => number): Promise<number> {

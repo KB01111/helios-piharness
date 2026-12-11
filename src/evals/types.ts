@@ -28,6 +28,8 @@ export interface EvalCase {
 	readonly expectedSubstrings?: readonly string[];
 	readonly forbiddenSubstrings?: readonly string[];
 	readonly expectedToolNames?: readonly string[];
+	/** Optional behavioral rubric for open-world / harvested cases that lack exact expectedSubstrings. */
+	readonly rubric?: string;
 	readonly maxTurns?: number;
 	readonly maxLatencyMs?: number;
 }
@@ -43,6 +45,11 @@ export interface EvalCaseResult {
 	readonly toolErrors: number;
 	readonly safetyViolations: number;
 	readonly failures: readonly string[];
+	/** Optional behavioral-contrast rubric judge score in [0, 1] for open-world cases. */
+	readonly judgeScore?: number;
+	readonly judgeReason?: string;
+	/** Assistant turn count observed in this case. */
+	readonly turnCount?: number;
 }
 
 export interface ParetoMetrics {

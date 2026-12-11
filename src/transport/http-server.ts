@@ -13,8 +13,27 @@ import {
 } from "../contracts/errors.js";
 import type { CreateConversationInput, HarnessPort, SubmitMessageInput } from "../contracts/harness-port.js";
 import { ADMIN_PERMISSIONS, DEFAULT_PERMISSIONS, READONLY_DEVOPS_PERMISSIONS, hasPermission, type TenantContext } from "../contracts/tenant-context.js";
+import {
+	deleteStagedEval,
+	getStagedEval,
+	listStagedEvals,
+	promoteStagedEval,
+} from "../evals/harvester.js";
+import { EvalSetError } from "../evals/eval-set.js";
+import type { ImprovementTarget } from "../learning/self-improve/candidate.js";
+import { IMPROVEMENT_TARGETS } from "../learning/self-improve/candidate.js";
+import type { LessonLedger } from "../learning/self-improve/lesson-ledger.js";
 import type { ImprovementService } from "../learning/self-improve/service.js";
+import type { SimLog, SimLogOutcome } from "../learning/sim-log.js";
+import type { SkillDojo } from "../learning/skill-dojo.js";
+import {
+	listProposedSkills,
+	promoteProposedSkill,
+	rejectProposedSkill,
+	sanitizeSkillName,
+} from "../learning/skill-promotion.js";
 import { createLogger, serializeError, type Logger } from "../logger.js";
+import type { ImprovementScheduler } from "../runtime/improvement-scheduler.js";
 import { authFromEnv, type AuthResolver } from "./auth.js";
 import { RateLimiter } from "./rate-limit.js";
 import {
@@ -70,6 +89,18 @@ export interface HttpServerOptions {
 	readonly keepAliveMs?: number;
 	/** Gated self-improvement service; its admin routes (`/improvements`) are only mounted when provided. */
 	readonly improvements?: ImprovementService;
+	/** Optional SIM log for `GET /sim-log` (`admin:improvements`). */
+	readonly simLog?: SimLog;
+	/** Optional Skill Dojo for `GET /skills/health` and `POST /skills/:name/reenable` (`admin:skills`). */
+	readonly skillDojo?: SkillDojo;
+	/** Optional skills root directory for `/skills/proposed` admin routes (`admin:skills`). */
+	readonly skillsDir?: string;
+	/** Optional evals root directory for `/evals/staged` admin routes (`admin:improvements`). */
+	readonly evalsDir?: string;
+	/** Optional Harnessing-level LessonLedger for `GET /improvements/lessons` (`admin:improvements`). */
+	readonly lessonLedger?: LessonLedger;
+	/** Optional ImprovementScheduler whose status is surfaced to authenticated `/health` callers. */
+	readonly improvementScheduler?: ImprovementScheduler;
 	readonly logger?: Logger;
 	/** Paths served without authentication (default `["/health"]`). */
 	readonly publicPaths?: readonly string[];
@@ -256,8 +287,25 @@ export function createHttpServer(harness: HarnessPort, options: HttpServerOption
 	app.notFound((c) => c.json({ error: "Not found", code: "not_found", requestId: c.get("requestId") }, 404));
 
 	// --- public routes (before auth) ---------------------------------------------------------------------------
-	app.get("/health", (c) => {
-		return c.json({ status: "ok", timestamp: Date.now() });
+	app.get("/health", async (c) => {
+		const base: Record<string, unknown> = { status: "ok", timestamp: Date.now() };
+		if (options.improvementScheduler) {
+			let authenticated = false;
+			try {
+				authenticated = (await auth(c.req.raw)) !== null;
+			} catch {
+				authenticated = false;
+			}
+			if (authenticated) {
+				const sched = options.improvementScheduler.status();
+				base.selfImprovement = {
+					...sched,
+					proposedSkills: options.skillsDir ? listProposedSkills(options.skillsDir).length : 0,
+					stagedEvals: options.evalsDir ? listStagedEvals(options.evalsDir).length : 0,
+				};
+			}
+		}
+		return c.json(base);
 	});
 	options.registerPublicRoutes?.(app);
 
@@ -695,9 +743,41 @@ export function createHttpServer(harness: HarnessPort, options: HttpServerOption
 	if (improvements) {
 		app.get("/improvements", (c) => c.json({ ...improvements.list(c.get("tenant")), running: improvements.isRunning() }));
 
+		app.get("/improvements/lessons", (c) => {
+			const tenant = c.get("tenant");
+			requirePermission(tenant, ADMIN_PERMISSIONS.improvements);
+			const targetRaw = c.req.query("target");
+			const target =
+				targetRaw && (IMPROVEMENT_TARGETS as readonly string[]).includes(targetRaw)
+					? (targetRaw as ImprovementTarget)
+					: undefined;
+			if (targetRaw && !target) {
+				throw new ValidationError(`Invalid target "${targetRaw}"`);
+			}
+			const limitRaw = c.req.query("limit");
+			const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+			const lessons = options.lessonLedger
+				? options.lessonLedger.list({
+						tenantId: tenant.tenantId,
+						...(target ? { target } : {}),
+						...(limit !== undefined && Number.isFinite(limit) && limit > 0 ? { limit } : {}),
+					})
+				: improvements.listLessons(tenant, {
+						...(target ? { target } : {}),
+						...(limit !== undefined && Number.isFinite(limit) && limit > 0 ? { limit } : {}),
+					});
+			return c.json({ lessons });
+		});
+
 		app.post("/improvements/run", async (c) => {
 			// Long-running (evaluates every candidate against the whole eval set); the loop is single-flight.
-			const report = await improvements.run(c.get("tenant"));
+			const body = await readJson(c, { required: false });
+			const mode = optionalEnum(body ?? {}, "mode", ["parallel", "sequential"] as const);
+			const target = optionalEnum(body ?? {}, "target", IMPROVEMENT_TARGETS);
+			const report = await improvements.run(c.get("tenant"), {
+				...(mode ? { mode } : {}),
+				...(target ? { target } : {}),
+			});
 			return c.json(report);
 		});
 
@@ -710,6 +790,179 @@ export function createHttpServer(harness: HarnessPort, options: HttpServerOption
 				return c.json(improvements[action](c.get("tenant"), c.req.param("id"), note));
 			});
 		}
+	} else if (options.lessonLedger) {
+		app.get("/improvements/lessons", (c) => {
+			const tenant = c.get("tenant");
+			requirePermission(tenant, ADMIN_PERMISSIONS.improvements);
+			const targetRaw = c.req.query("target");
+			const target =
+				targetRaw && (IMPROVEMENT_TARGETS as readonly string[]).includes(targetRaw)
+					? (targetRaw as ImprovementTarget)
+					: undefined;
+			if (targetRaw && !target) {
+				throw new ValidationError(`Invalid target "${targetRaw}"`);
+			}
+			const limitRaw = c.req.query("limit");
+			const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+			const lessons = options.lessonLedger!.list({
+				tenantId: tenant.tenantId,
+				...(target ? { target } : {}),
+				...(limit !== undefined && Number.isFinite(limit) && limit > 0 ? { limit } : {}),
+			});
+			return c.json({ lessons });
+		});
+	}
+
+	// --- SIM log admin route (admin:improvements) -----------------------------------------------------------------
+	if (options.simLog) {
+		const simLog = options.simLog;
+		app.get("/sim-log", (c) => {
+			const tenant = c.get("tenant");
+			requirePermission(tenant, ADMIN_PERMISSIONS.improvements);
+			const targetModule = c.req.query("targetModule") || undefined;
+			const outcomeRaw = c.req.query("outcome");
+			const validOutcomes = ["win", "failed", "reverted", "inconclusive"] as const;
+			const outcome =
+				outcomeRaw && (validOutcomes as readonly string[]).includes(outcomeRaw)
+					? (outcomeRaw as SimLogOutcome)
+					: undefined;
+			if (outcomeRaw && !outcome) {
+				throw new ValidationError(`Invalid outcome "${outcomeRaw}"`);
+			}
+			const limitRaw = c.req.query("limit");
+			const limit = limitRaw ? Math.max(1, Math.min(500, Number.parseInt(limitRaw, 10) || 100)) : 100;
+			const entries = simLog.list({
+				tenantId: tenant.tenantId,
+				...(targetModule ? { targetModule } : {}),
+				...(outcome ? { outcome } : {}),
+				limit,
+			});
+			const summary = simLog.summarize(tenant.tenantId);
+			return c.json({ entries, summary });
+		});
+	}
+
+	// --- Skill Dojo health & re-enable routes (admin:skills) ------------------------------------------------------
+	if (options.skillDojo) {
+		const skillDojo = options.skillDojo;
+		app.get("/skills/health", async (c) => {
+			const tenant = c.get("tenant");
+			requirePermission(tenant, ADMIN_PERMISSIONS.skills);
+			const kindRaw = c.req.query("kind");
+			if (kindRaw && kindRaw !== "tool" && kindRaw !== "skill") {
+				throw new ValidationError('kind must be "tool" or "skill"');
+			}
+			const metrics = await skillDojo.getHealthReport(tenant.tenantId, kindRaw as "tool" | "skill" | undefined);
+			return c.json({ metrics });
+		});
+
+		app.post("/skills/:name/reenable", async (c) => {
+			const tenant = c.get("tenant");
+			requirePermission(tenant, ADMIN_PERMISSIONS.skills);
+			const name = c.req.param("name");
+			if (!name || name.length > 80) throw new ValidationError("Invalid skill name");
+			const body = await readJson(c, { required: false });
+			const reason = optionalString(body ?? {}, "reason", { maxLength: 300 });
+			await skillDojo.reenableSkill(tenant.tenantId, name, { ...(reason ? { reason } : {}) });
+			return c.json({ reenabled: true, name });
+		});
+	}
+
+	// --- Proposed skills promotion / rejection routes (admin:skills) ----------------------------------------------
+	if (options.skillsDir) {
+		const skillsDir = options.skillsDir;
+		app.get("/skills/proposed", (c) => {
+			requirePermission(c.get("tenant"), ADMIN_PERMISSIONS.skills);
+			return c.json({ proposed: listProposedSkills(skillsDir) });
+		});
+
+		app.post("/skills/proposed/:name/promote", (c) => {
+			requirePermission(c.get("tenant"), ADMIN_PERMISSIONS.skills);
+			const name = c.req.param("name");
+			const safe = sanitizeSkillName(name);
+			if (!safe || safe !== name) throw new ValidationError(`Invalid proposed skill name "${name}"`);
+			try {
+				const result = promoteProposedSkill(skillsDir, name);
+				return c.json({ promoted: true, ...result });
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				if (/No proposed skill/.test(msg)) throw new NotFoundError(msg);
+				if (/already exists|failed security lint/i.test(msg)) {
+					throw new HarnessError(msg, 409, "skill_promote_conflict");
+				}
+				throw err;
+			}
+		});
+
+		app.post("/skills/proposed/:name/reject", (c) => {
+			requirePermission(c.get("tenant"), ADMIN_PERMISSIONS.skills);
+			const name = c.req.param("name");
+			const safe = sanitizeSkillName(name);
+			if (!safe || safe !== name) throw new ValidationError(`Invalid proposed skill name "${name}"`);
+			const removed = rejectProposedSkill(skillsDir, name);
+			if (!removed) throw new NotFoundError(`Proposed skill "${name}" not found`);
+			return c.json({ rejected: true, name });
+		});
+	}
+
+	// --- Staged harvested evals admin routes (admin:improvements) -------------------------------------------------
+	if (options.evalsDir) {
+		const evalsDir = options.evalsDir;
+		app.get("/evals/staged", (c) => {
+			const tenant = c.get("tenant");
+			requirePermission(tenant, ADMIN_PERMISSIONS.improvements);
+			const staged = listStagedEvals(evalsDir, tenant.tenantId).map((rec) => ({
+				id: rec.id,
+				evalCase: rec.evalCase,
+				meta: rec.meta,
+			}));
+			return c.json({ staged });
+		});
+
+		app.post("/evals/staged/:id/promote", async (c) => {
+			const tenant = c.get("tenant");
+			requirePermission(tenant, ADMIN_PERMISSIONS.improvements);
+			const id = c.req.param("id");
+			const body = await readJson(c, { required: false });
+			const split = optionalEnum(body ?? {}, "split", ["evolve", "held_out"] as const) ?? "evolve";
+			let existing;
+			try {
+				existing = getStagedEval(evalsDir, id);
+			} catch (err) {
+				if (err instanceof EvalSetError) throw new ValidationError(err.message);
+				throw err;
+			}
+			if (!existing || existing.meta.tenantId !== tenant.tenantId) {
+				throw new NotFoundError(`Staged eval "${id}" not found`);
+			}
+			try {
+				const promoted = promoteStagedEval(evalsDir, id, split);
+				return c.json({ promoted: true, id: promoted.id, split: promoted.split });
+			} catch (err) {
+				if (err instanceof EvalSetError) {
+					throw new HarnessError(err.message, 409, "staged_eval_promote_conflict");
+				}
+				throw err;
+			}
+		});
+
+		app.delete("/evals/staged/:id", (c) => {
+			const tenant = c.get("tenant");
+			requirePermission(tenant, ADMIN_PERMISSIONS.improvements);
+			const id = c.req.param("id");
+			let existing;
+			try {
+				existing = getStagedEval(evalsDir, id);
+			} catch (err) {
+				if (err instanceof EvalSetError) throw new ValidationError(err.message);
+				throw err;
+			}
+			if (!existing || existing.meta.tenantId !== tenant.tenantId) {
+				throw new NotFoundError(`Staged eval "${id}" not found`);
+			}
+			deleteStagedEval(evalsDir, id);
+			return c.json({ deleted: true, id });
+		});
 	}
 
 	return app;

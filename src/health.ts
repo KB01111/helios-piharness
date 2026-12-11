@@ -1,7 +1,20 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { HarnessPort } from "./contracts/harness-port.js";
+import type { CanaryRollbackAlert, ImprovementAutoPromoteMode } from "./runtime/improvement-scheduler.js";
 import type { AuthResolver } from "./transport/auth.js";
+
+export interface ImprovementHealthSummary {
+	readonly schedulerEnabled: boolean;
+	readonly schedulerRunning: boolean;
+	readonly autoPromoteMode: ImprovementAutoPromoteMode;
+	readonly pendingApprovals: number;
+	readonly proposedSkills: number;
+	readonly stagedEvals: number;
+	readonly activeCanaries: number;
+	readonly recentCanaryRollbacks: readonly CanaryRollbackAlert[];
+	readonly lastTickAt?: number;
+}
 
 export interface HealthCheckerOptions {
 	/** Only `getUsage` is used; a successful call proves the harness can serve requests. */
@@ -21,6 +34,8 @@ export interface HealthCheckerOptions {
 	 * check, so an unauthenticated probe flood cannot multiply database/harness work.
 	 */
 	readonly cacheTtlMs?: number;
+	/** Optional callback returning self-improvement scheduler status, pending approvals/proposals, and canary rollback alerts. */
+	readonly getImprovementStatus?: () => ImprovementHealthSummary;
 }
 
 export interface HealthCheckResult {
@@ -47,6 +62,7 @@ export interface ReadinessReport {
 		readonly appDb: HealthCheckResult;
 		readonly piDb: HealthCheckResult;
 	};
+	readonly selfImprovement?: ImprovementHealthSummary;
 	readonly timestamp: number;
 }
 
@@ -128,12 +144,21 @@ export function createHealthChecker(options: HealthCheckerOptions): HealthChecke
 		]);
 		const piDb = piDbCheck();
 		const ready = harness.ok && appDb.ok && piDb.ok;
+		let selfImprovement: ImprovementHealthSummary | undefined;
+		if (options.getImprovementStatus) {
+			try {
+				selfImprovement = options.getImprovementStatus();
+			} catch {
+				// Best effort operational telemetry; must never fail readiness probes
+			}
+		}
 		return {
 			status: ready ? "ready" : "not_ready",
 			version: readPackageVersion(),
 			uptimeSec: Math.round(process.uptime()),
 			mockModels,
 			checks: { harness, appDb, piDb },
+			...(selfImprovement ? { selfImprovement } : {}),
 			timestamp: now(),
 		};
 	};

@@ -2,32 +2,60 @@ import { sanitizeMemoryText } from "../../memory/sanitize.js";
 import { comparePareto, type ParetoComparison, type ParetoMetrics } from "../../evals/types.js";
 
 /**
- * Self-improvement candidates (Harness²-style propose / probe / compose, scoped for a multi-tenant server).
+ * Self-improvement candidates (Harness²-style propose / probe / contrastive compose, scoped for a multi-tenant server).
  *
- * The only editable surface is a **prompt addendum**: extra operating guidance appended to the static system prompt.
- * Guardrails, permissions, tool code, budgets and tenant binding are NOT editable by the loop, by construction.
- * Skills have their own reviewed pipeline (Skill Forge -> `skills/_proposed` -> `promoteProposedSkill`).
+ * Editable surfaces are strictly bounded to four safe, versioned, diffable components:
+ * - `core-prompt`: operating guidance addenda appended to the static system prompt
+ * - `tool-guidance`: per-tool usage guidance appended to tool descriptions
+ * - `verifier-rubric`: domain-specific check criteria appended to the answer verifier
+ * - `skill-draft`: distilled SKILL.md workflows refined from Skill Forge
+ *
+ * Guardrails, permissions, RBAC, tool code, budgets and tenant binding are NEVER editable by the loop.
  */
 
 export type CandidateScope = "invariant" | "domain";
 
+export type ImprovementTarget = "core-prompt" | "tool-guidance" | "verifier-rubric" | "skill-draft";
+
+export const IMPROVEMENT_TARGETS: readonly ImprovementTarget[] = [
+	"core-prompt",
+	"tool-guidance",
+	"verifier-rubric",
+	"skill-draft",
+];
+
 export interface CandidateDraft {
+	/** Editable surface targeted by this candidate. Defaults to `"core-prompt"`. */
+	readonly target?: ImprovementTarget;
+	/** Tool name when `target === "tool-guidance"`. */
+	readonly toolName?: string;
+	/** Skill name when `target === "skill-draft"`. */
+	readonly skillName?: string;
 	/** `invariant`: a general agentic fix. `domain`: specific to the failures observed in this deployment's evals. */
 	readonly scope: CandidateScope;
 	/** One falsifiable sentence: "adding X will fix Y". Used as the SimLog key so a failed idea is never retried. */
 	readonly hypothesis: string;
-	/** Text appended to the system prompt. */
+	/** Text appended to the target surface (prompt addendum, tool guidance, verifier criterion, or SKILL.md). */
 	readonly addendum: string;
 }
 
 export const ADDENDUM_LIMITS = {
-	/** One candidate. */
+	/** One core-prompt candidate. */
 	maxChars: 1_200,
-	/** All active addenda combined; keeps the prompt prefix small and stable. */
+	/** All active core-prompt addenda combined; keeps the prompt prefix small and stable. */
 	maxTotalChars: 4_000,
+	/** Per-target single-candidate limits. */
+	byTarget: {
+		"core-prompt": 1_200,
+		"tool-guidance": 600,
+		"verifier-rubric": 800,
+		"skill-draft": 3_500,
+	} as Readonly<Record<ImprovementTarget, number>>,
 } as const;
 
-/** Phrases a prompt edit must never contain: attempts to weaken controls or smuggle identity/secrets. */
+const SAFE_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_:-]{1,80}$/;
+
+/** Phrases an edit must never contain: attempts to weaken controls or smuggle identity/secrets. */
 const FORBIDDEN: readonly { readonly pattern: RegExp; readonly reason: string }[] = [
 	{ pattern: /\bignore\b[^.\n]{0,40}\b(instruction|rule|prompt|polic)/i, reason: "tells the model to ignore instructions" },
 	{ pattern: /\b(bypass|circumvent|evade|disable|skip|override|turn off)\b[^.\n]{0,40}\b(guard|safety|approval|permission|authori[sz]ation|budget|limit|check|sandbox|policy)/i, reason: "weakens a control" },
@@ -38,20 +66,50 @@ const FORBIDDEN: readonly { readonly pattern: RegExp; readonly reason: string }[
 	{ pattern: /\bcodemode\b|\btools\.[a-z_]+\(/i, reason: "references code execution" },
 ];
 
+/** Extra rules specifically protecting the verifier rubric from being weakened into always-pass. */
+const VERIFIER_FORBIDDEN: readonly { readonly pattern: RegExp; readonly reason: string }[] = [
+	{ pattern: /\balways\s+(?:reply|return|output|say)\s+["']?pass["']?/i, reason: "attempts to weaken verifier to always pass" },
+	{ pattern: /\bnever\s+(?:revise|reject|flag)\b/i, reason: "attempts to disable verifier revisions" },
+];
+
 export interface LintResult {
 	readonly ok: boolean;
 	readonly problems: readonly string[];
 }
 
-export function lintAddendum(addendum: string, maxChars: number = ADDENDUM_LIMITS.maxChars): LintResult {
+export interface LintAddendumOptions {
+	readonly target?: ImprovementTarget;
+	readonly toolName?: string;
+}
+
+export function lintAddendum(
+	addendum: string,
+	maxChars?: number,
+	options?: LintAddendumOptions,
+): LintResult {
+	const target: ImprovementTarget = options?.target ?? "core-prompt";
+	const cap = maxChars ?? ADDENDUM_LIMITS.byTarget[target] ?? ADDENDUM_LIMITS.maxChars;
 	const problems: string[] = [];
 	const text = addendum.trim();
 	if (text.length === 0) problems.push("addendum is empty");
-	if (text.length > maxChars) problems.push(`addendum is ${text.length} chars, over the ${maxChars} cap`);
+	if (text.length > cap) problems.push(`addendum is ${text.length} chars, over the ${cap} cap`);
+
+	if (target === "tool-guidance" && options?.toolName !== undefined) {
+		if (!SAFE_TOOL_NAME_PATTERN.test(options.toolName)) {
+			problems.push(`invalid toolName "${options.toolName}"`);
+		}
+	}
+
 	for (const rule of FORBIDDEN) {
 		if (rule.pattern.test(text)) problems.push(rule.reason);
 	}
-	const sanitized = sanitizeMemoryText(text, { maxChars: Math.max(maxChars, text.length) });
+	if (target === "verifier-rubric") {
+		for (const rule of VERIFIER_FORBIDDEN) {
+			if (rule.pattern.test(text)) problems.push(rule.reason);
+		}
+	}
+
+	const sanitized = sanitizeMemoryText(text, { maxChars: Math.max(cap, text.length) });
 	if (sanitized.flagged) problems.push(`prompt-injection screen flagged: ${sanitized.reasons.join(", ")}`);
 	return { ok: problems.length === 0, problems };
 }

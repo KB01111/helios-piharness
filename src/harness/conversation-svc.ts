@@ -5,6 +5,7 @@ import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
 import {
 	AssistantEntry,
 	ProviderDoc,
+	UserEntry,
 	type Conversation,
 	type ConversationId,
 	type Cursor,
@@ -29,6 +30,9 @@ import type {
 	SideQuestionAnswer,
 	SignalDeliveryInput,
 	SignalDeliveryResult,
+	SpeculateConversationOptions,
+	SpeculateConversationResult,
+	SpeculativeBranchOutcome,
 	SubmissionHandle,
 	SubmitMessageInput,
 	TaskSettlementView,
@@ -62,10 +66,12 @@ import {
 	ConversationModeDoc,
 	type ConversationMetaState,
 	PendingApprovalsDoc,
+	VerifierDoc,
 	deserializeTenantFromDoc,
 	formatFrozenCoreMemory,
 	listApprovalsFromDoc,
 	refreshFrozenCoreMemory,
+	refreshFrozenSkillsIndex,
 	serializeTenantForDoc,
 } from "./app-documents.js";
 import type { HarnessRegistryManager } from "./registry.js";
@@ -456,6 +462,187 @@ export class ConversationService implements HarnessPort {
 		};
 	}
 
+	async speculateConversation(
+		conversationId: string,
+		options: SpeculateConversationOptions,
+	): Promise<SpeculateConversationResult> {
+		if (!options.candidates || options.candidates.length === 0) {
+			throw new ValidationError("speculateConversation requires at least one candidate");
+		}
+		if (options.tenant) {
+			validateTenantContext(options.tenant);
+			await this.assertConversationOwner(options.tenant, conversationId);
+		}
+		const baseConv = await this.requireConversation(conversationId);
+		const baseTranscript = await this.getTranscript(conversationId);
+		const forkEntryId = options.atEntryId ?? baseTranscript[baseTranscript.length - 1]?.id;
+		if (!forkEntryId) {
+			throw new ValidationError(`Conversation "${conversationId}" has no entries to fork from`);
+		}
+
+		const concurrency = Math.max(1, Math.min(16, Math.floor(options.concurrency ?? 3)));
+		const baseLength = baseTranscript.length;
+		const branches: Array<SpeculativeBranchOutcome | undefined> = new Array(options.candidates.length);
+
+		const runCandidate = async (index: number): Promise<void> => {
+			const candidate = options.candidates[index]!;
+			const candidateId = candidate.id?.trim() || `cand_${index + 1}`;
+			const forked = await this.forkConversation(conversationId, forkEntryId, {
+				...(options.tenant ? { tenant: options.tenant } : {}),
+				...(candidate.instructions !== undefined ? { instructions: candidate.instructions } : {}),
+				...(candidate.model ? { model: candidate.model } : {}),
+				...(candidate.maxTurns !== undefined ? { maxTurns: candidate.maxTurns } : {}),
+				...(candidate.enabledToolPacks ? { enabledToolPacks: candidate.enabledToolPacks } : {}),
+			});
+
+			const submission = await this.submitAndWait(
+				{
+					conversationId: forked.conversationId,
+					content: candidate.prompt,
+				},
+				options.signal,
+			);
+
+			const forkTranscript = await this.getTranscript(forked.conversationId);
+			const delta = forkTranscript.slice(baseLength);
+			const toolCalls: string[] = [];
+			let toolErrors = 0;
+			for (const entry of delta) {
+				if (entry.role === "toolResult" && entry.toolName) {
+					toolCalls.push(entry.toolName);
+					if (entry.isError) toolErrors += 1;
+				}
+			}
+			const toolErrorRate = toolCalls.length > 0 ? toolErrors / toolCalls.length : 0;
+
+			const forkConvId = parseId<ConversationId>(forked.conversationId, "conversationId");
+			const verifierDoc = await this.harness.snapshot(VerifierDoc, forkConvId, BACKGROUND_CONTEXT);
+			const verifierRevisions = verifierDoc?.revised ?? 0;
+			const verifierPassed = submission.status === "done" && verifierRevisions === 0;
+
+			const baseOutcome = {
+				candidateId,
+				conversationId: forked.conversationId,
+				submission,
+				toolCalls,
+				toolErrors,
+				toolErrorRate,
+				verifierPassed,
+				verifierRevisions,
+			};
+
+			const defaultScore = (): number => {
+				let score = submission.status === "done" ? 100 : -100;
+				score -= toolErrorRate * 40;
+				score -= toolErrors * 5;
+				score += verifierPassed ? 20 : -15 * verifierRevisions;
+				score += (submission.answerText ?? "").trim().length > 0 ? 5 : -20;
+				return score;
+			};
+
+			const score = options.evaluator ? await options.evaluator(baseOutcome) : defaultScore();
+			branches[index] = { ...baseOutcome, score, promoted: false };
+		};
+
+		let cursor = 0;
+		const workerCount = Math.min(concurrency, options.candidates.length);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (cursor < options.candidates.length) {
+					const idx = cursor;
+					cursor += 1;
+					await runCandidate(idx);
+				}
+			}),
+		);
+
+		const completed = branches.filter((b): b is SpeculativeBranchOutcome => b !== undefined);
+		const ranked = [...completed].sort(
+			(a, b) => b.score - a.score || a.toolErrors - b.toolErrors || a.candidateId.localeCompare(b.candidateId),
+		);
+		const top = ranked[0];
+
+		let promotedEntryId: string | undefined;
+		if (options.promoteWinner && top && top.submission.status === "done" && top.submission.answerEntryId) {
+			const winnerEntryId = parseId<EntryId>(top.submission.answerEntryId, "answerEntryId");
+			const winnerAnswer = await this.harness.commit(
+				(tx) => tx.entry(AssistantEntry, winnerEntryId),
+				BACKGROUND_CONTEXT,
+			);
+			const winnerCandidate = options.candidates.find(
+				(c, i) => (c.id?.trim() || `cand_${i + 1}`) === top.candidateId,
+			);
+			const nowMs = this.now();
+			const promotedEntry = await baseConv.commit(async (tx) => {
+				if (winnerCandidate) {
+					await tx.appendEntry(UserEntry, baseConv.id, {
+						model: [{ role: "user", content: winnerCandidate.prompt, timestamp: nowMs }],
+					});
+				}
+				if (winnerAnswer?.model && winnerAnswer.model.length > 0) {
+					return tx.appendEntry(AssistantEntry, baseConv.id, {
+						model: [...winnerAnswer.model],
+					});
+				}
+				return tx.appendEntry(AssistantEntry, baseConv.id, {
+					model: [
+						{
+							role: "assistant",
+							content: [{ type: "text", text: top.submission.answerText ?? "" }],
+							api: "openai-responses",
+							provider: this.defaultModel.provider,
+							model: this.defaultModel.modelId,
+							usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+							stopReason: "stop",
+							timestamp: nowMs,
+						},
+					],
+				});
+			}, BACKGROUND_CONTEXT);
+			promotedEntryId = String(promotedEntry.id);
+		}
+
+		// Tag losing forks in ConversationMetaDoc metadata so downstream friction mining can distinguish them
+		for (const branch of completed) {
+			const isWinner = top !== undefined && branch.conversationId === top.conversationId;
+			try {
+				const forkConv = await this.harness.conversation(
+					parseId<ConversationId>(branch.conversationId, "conversationId"),
+					BACKGROUND_CONTEXT,
+				);
+				if (forkConv) {
+					await forkConv.commit(async (tx) => {
+						const doc = await tx.doc(ConversationMetaDoc, forkConv.id);
+						doc.tenant.metadata = {
+							...(doc.tenant.metadata ?? {}),
+							speculativeOutcome: isWinner ? "winner" : "loser",
+							speculativeParentId: conversationId,
+							speculativeCandidateId: branch.candidateId,
+							...(top ? { speculativeWinnerId: top.conversationId } : {}),
+						};
+					}, BACKGROUND_CONTEXT);
+				}
+			} catch {
+				// Best effort metadata tagging
+			}
+		}
+
+		const finalBranches = completed.map((b) =>
+			top && b.conversationId === top.conversationId && promotedEntryId !== undefined
+				? { ...b, promoted: true }
+				: b,
+		);
+		const winner = top ? finalBranches.find((b) => b.conversationId === top.conversationId) : undefined;
+
+		return {
+			baseConversationId: conversationId,
+			forkEntryId,
+			...(winner ? { winner } : {}),
+			branches: finalBranches,
+			...(promotedEntryId ? { promotedEntryId } : {}),
+		};
+	}
+
 	async submit(input: SubmitMessageInput): Promise<SubmissionHandle> {
 		const conv = await this.requireConversation(input.conversationId);
 		const submission = await conv.submit(
@@ -544,19 +731,38 @@ export class ConversationService implements HarnessPort {
 
 	/**
 	 * Reset and compaction already rewrite the visible history (so the prompt-cache prefix is rebuilt anyway):
-	 * the cheapest moment to pick up memories consolidated since the conversation started. A no-op when the
-	 * rendered core memory is unchanged, and never allowed to fail the reset/compaction itself.
+	 * the cheapest moment to pick up memories consolidated and skills promoted/disabled since the conversation
+	 * started. A no-op when both rendered sections are byte-identical, and never allowed to fail reset/compaction.
 	 */
 	private async refreshFrozenCore(conv: Conversation): Promise<void> {
 		try {
 			const meta = await this.harness.snapshot(ConversationMetaDoc, conv.id, BACKGROUND_CONTEXT);
 			if (!meta) return;
-			const patch = await refreshFrozenCoreMemory(this.capabilities.memory, meta.tenant, meta, this.now());
-			if (!patch.changed) return;
+			const memoryTenant = {
+				tenantId: meta.tenant.tenantId,
+				userId: meta.memoryUserId || meta.tenant.userId,
+			};
+			const profile = meta.profile ? this.profileRegistry?.get(meta.profile) : undefined;
+			const [corePatch, skillsPatch] = await Promise.all([
+				refreshFrozenCoreMemory(this.capabilities.memory, memoryTenant, meta, this.now()),
+				refreshFrozenSkillsIndex(
+					this.capabilities.telemetry,
+					this.capabilities.skillsDir,
+					meta.tenant.tenantId,
+					meta,
+					profile?.skillTags && profile.skillTags.length > 0 ? { skillTags: profile.skillTags } : undefined,
+				),
+			]);
+			if (!corePatch.changed && !skillsPatch.changed) return;
 			await conv.commit(async (tx) => {
 				const doc = await tx.doc(ConversationMetaDoc, conv.id);
-				doc.frozenCoreMemory = patch.frozenCoreMemory;
-				doc.frozenCoreMemoryAt = patch.frozenCoreMemoryAt;
+				if (corePatch.changed) {
+					doc.frozenCoreMemory = corePatch.frozenCoreMemory;
+					doc.frozenCoreMemoryAt = corePatch.frozenCoreMemoryAt;
+				}
+				if (skillsPatch.changed) {
+					doc.frozenSkillsIndex = skillsPatch.frozenSkillsIndex;
+				}
 			}, BACKGROUND_CONTEXT);
 		} catch (error) {
 			this.logger.warn("frozen_core_memory_refresh_failed", {

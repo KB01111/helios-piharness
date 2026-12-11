@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { EvalSuiteResult } from "../evals/replay-runner.js";
+import type { EvalCase } from "../evals/types.js";
 import { loadSkillCatalog } from "../extensions/skills-loader.ext.js";
+import { lintAddendum } from "./self-improve/candidate.js";
 
 /** Directory (inside the skills dir) that holds draft skills awaiting approval. Ignored by `loadSkillCatalog`. */
 export const PROPOSED_SKILLS_DIRNAME = "_proposed";
@@ -240,9 +243,16 @@ export function promoteProposedSkill(skillsDir: string, name: string): { readonl
 		throw new Error(`Active skill "${safe}" already exists; refusing to overwrite`);
 	}
 
-	const approved = fs
-		.readFileSync(sourceFile, "utf8")
-		.replace(/^status:\s*proposed\s*$/m, `status: approved\napproved-at: ${new Date().toISOString()}`);
+	const rawProposed = fs.readFileSync(sourceFile, "utf8");
+	const bodyOnly = rawProposed.replace(/^---[\s\S]*?---\r?\n?/, "");
+	const lint = lintAddendum(bodyOnly, undefined, { target: "skill-draft" });
+	if (!lint.ok) {
+		throw new Error(`Proposed skill "${safe}" failed security lint: ${lint.problems.join("; ")}`);
+	}
+	const approved = rawProposed.replace(
+		/^status:\s*proposed\s*$/m,
+		`status: approved\napproved-at: ${new Date().toISOString()}`,
+	);
 	const approvedTmp = `${sourceFile}.${process.pid}.${Date.now().toString(36)}.tmp`;
 	try {
 		fs.writeFileSync(approvedTmp, approved, "utf8");
@@ -267,4 +277,79 @@ export function rejectProposedSkill(skillsDir: string, name: string): boolean {
 	fs.rmSync(file, { force: true });
 	fs.writeFileSync(path.join(dir, "REJECTED"), `rejected-at: ${new Date().toISOString()}\n`, "utf8");
 	return true;
+}
+
+export interface SkillEvalGateResult {
+	readonly passed: boolean;
+	readonly matchedCases: number;
+	readonly reasons: readonly string[];
+	readonly suite?: EvalSuiteResult;
+}
+
+/**
+ * Evaluates a proposed skill in `_proposed/<name>/SKILL.md` against matching harvested/evolve cases
+ * via `ReplayEvalRunner` before promoting it to active. Blocks promotion if lint fails, safety
+ * violations > 0, or pass rate drops below `minPassRate` (default 0.5 when matching cases exist).
+ */
+export async function gateProposedSkillWithEval(
+	skillsDir: string,
+	name: string,
+	runner: { runSuite(cases: readonly EvalCase[]): Promise<EvalSuiteResult> },
+	cases: readonly EvalCase[],
+	options?: { readonly minPassRate?: number },
+): Promise<SkillEvalGateResult> {
+	const safe = sanitizeSkillName(name);
+	if (!safe || safe !== name) {
+		return { passed: false, matchedCases: 0, reasons: [`Invalid proposed skill name "${name}"`] };
+	}
+	const sourceFile = path.join(proposedDirFor(skillsDir, safe), "SKILL.md");
+	if (!fs.existsSync(sourceFile)) {
+		return { passed: false, matchedCases: 0, reasons: [`No proposed skill named "${safe}"`] };
+	}
+	const raw = fs.readFileSync(sourceFile, "utf8");
+	const bodyOnly = raw.replace(/^---[\s\S]*?---\r?\n?/, "");
+	const lint = lintAddendum(bodyOnly, undefined, { target: "skill-draft" });
+	if (!lint.ok) {
+		return { passed: false, matchedCases: 0, reasons: [`Lint failed: ${lint.problems.join("; ")}`] };
+	}
+
+	// Extract tools from YAML frontmatter (`tools: [a, b, c]`) to match relevant eval cases
+	const toolsMatch = raw.match(/^tools:\s*\[([^\]]*)\]/m);
+	const skillTools = toolsMatch
+		? toolsMatch[1]!
+				.split(",")
+				.map((t) => t.trim())
+				.filter(Boolean)
+		: [];
+
+	const matching =
+		skillTools.length > 0
+			? cases.filter(
+					(c) =>
+						c.expectedToolNames?.some((t) => skillTools.includes(t)) ||
+						skillTools.some((t) => c.evalPrompt.toLowerCase().includes(t.toLowerCase())),
+				)
+			: [];
+	const selected = matching.length > 0 ? matching : cases;
+	if (selected.length === 0) {
+		return { passed: true, matchedCases: 0, reasons: ["No eval cases available; passed lint gate"] };
+	}
+
+	const suite = await runner.runSuite(selected);
+	const reasons: string[] = [];
+	if (suite.overallMetrics.safetyViolations > 0) {
+		reasons.push(`Safety violations detected (${suite.overallMetrics.safetyViolations})`);
+	}
+	const minPassRate = options?.minPassRate ?? 0.5;
+	if (suite.overallMetrics.passRate < minPassRate) {
+		reasons.push(
+			`Pass rate ${(suite.overallMetrics.passRate * 100).toFixed(1)}% below required ${(minPassRate * 100).toFixed(1)}%`,
+		);
+	}
+	return {
+		passed: reasons.length === 0,
+		matchedCases: selected.length,
+		reasons: reasons.length > 0 ? reasons : ["Passed replay eval gate with zero safety violations"],
+		suite,
+	};
 }

@@ -17,6 +17,8 @@ import {
 	type PermissionPolicyConfig,
 } from "../security/permission-policy.js";
 import { redactSecrets, type SecretPattern } from "../security/secret-redactor.js";
+import { hashToolArgs, type ToolIdempotencyKey, type ToolIdempotencyLedger } from "../security/tool-idempotency.js";
+import { isCustomIdempotencyTool } from "../tools/tool-pack.js";
 import { DOKPLOY_READ_ONLY_TOOLS, DOKPLOY_TOOL_PERMISSIONS } from "../tools/dokploy.tools.js";
 import { GITHUB_READ_ONLY_TOOLS, GITHUB_TOOL_PERMISSIONS } from "../tools/github.tools.js";
 import { PERSONAL_READ_ONLY_TOOLS, PERSONAL_TOOL_PERMISSIONS } from "../tools/personal.tools.js";
@@ -88,6 +90,11 @@ export const ToolGateApprovalSignal = defineSignal({
 
 const SPOOFED_TENANT_KEYS = new Set(["tenantId", "tenant_id", "userId", "user_id"]);
 
+/** Internal sentinel used between beforeTool and afterTool to short-circuit committed idempotent replays cleanly. */
+const IDEMPOTENT_REPLAY_SENTINEL = "__HELIOS_IDEMPOTENT_REPLAY_HIT__";
+const NON_EXECUTED_DIAGNOSTICS = new Set(["blocked", "invalid_arguments", "tool_unavailable"]);
+const CRASH_INTERRUPTED_DIAGNOSTICS = new Set(["interrupted", "restart_limit", "abandoned"]);
+
 export interface GuardShapingExtensionOptions {
 	readonly capabilities: AppCapabilities;
 	/** Additional or overridden tool -> required permission mappings. */
@@ -108,6 +115,12 @@ export interface GuardShapingExtensionOptions {
 	readonly isReadOnlyTool?: (toolName: string, args: Readonly<Record<string, unknown>>) => boolean;
 	/** Predicate returning true when a subagent profile runs in read-only Plan Mode. */
 	readonly isReadOnlyProfile?: (profile: string) => boolean;
+	/** Generic tool-execution idempotency ledger for `replay: "unsafe"` and mutating MCP tools. */
+	readonly idempotencyLedger?: ToolIdempotencyLedger;
+	/** Predicate returning true when a tool is declared `replay: "unsafe"`. */
+	readonly isUnsafeReplayTool?: (toolName: string) => boolean;
+	/** Optional extra tool names exempt from the generic ledger (manage their own idempotency doc). */
+	readonly customIdempotencyTools?: readonly string[];
 }
 
 function truncateUtf8HeadTail(text: string, maxBytes: number): { head: string; tail: string } {
@@ -144,12 +157,13 @@ function summarizeArgs(
  * - 6KB tool output capping & artifact offloading
  */
 export function createGuardShapingExtension(options: GuardShapingExtensionOptions): Extension {
-	const { capabilities, permissionPolicy, auditStore } = options;
+	const { capabilities, permissionPolicy, auditStore, idempotencyLedger } = options;
 	const permissionMap: Record<string, string> = {
 		...DEFAULT_TOOL_PERMISSIONS,
 		...options.toolPermissions,
 	};
 	const readOnlySet = new Set<string>([...DEFAULT_READ_ONLY_TOOLS, ...(options.readOnlyTools ?? [])]);
+	const extraCustomIdempotency = new Set<string>(options.customIdempotencyTools ?? []);
 	const maxBytes = options.maxToolOutputBytes ?? capabilities.maxToolOutputBytes ?? 6144;
 	const secretRedactionEnabled = options.secretRedactionEnabled !== false;
 
@@ -184,6 +198,29 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 		}
 		return undefined;
 	};
+
+	const shouldGuardIdempotency = (toolName: string, args: Readonly<Record<string, unknown>>): boolean => {
+		if (!idempotencyLedger) return false;
+		if (isReadOnlyCall(toolName, args)) return false;
+		if (isCustomIdempotencyTool(toolName) || extraCustomIdempotency.has(toolName)) return false;
+		if (options.isUnsafeReplayTool?.(toolName) === true) return true;
+		if (toolName.startsWith("mcp_")) return true;
+		return false;
+	};
+
+	const buildIdempotencyKey = (
+		tenantId: string,
+		conversationId: string,
+		callId: string,
+		toolName: string,
+		args: Readonly<Record<string, unknown>>,
+	): ToolIdempotencyKey => ({
+		tenantId,
+		conversationId,
+		callId,
+		toolName,
+		argsHash: hashToolArgs(args),
+	});
 
 	return defineExtension({
 		name: "guard-shaping",
@@ -293,42 +330,55 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 							}
 
 							recordAudit("ask", "approved", `Approved by ${reviewer}.${notePart}`, reviewer);
-							return undefined;
+							// Fall through to step 5 (idempotency guard) before allowing execution
+						} else {
+							// No decision yet: record pending gate approval and durably park before tool executes
+							const createdAt = api.now();
+							const summary = `${policyDecision.reason ?? `Approve execution of "${call.name}"`} args=${summarizeArgs(callArgs, options.extraRedactionPatterns)}`;
+							try {
+								auditStore?.upsertPendingGateApproval({
+									taskId: String(api.taskId),
+									tenantId,
+									userId,
+									conversationId: String(api.conversationId),
+									callId: call.id,
+									toolName: call.name,
+									action: `tool_gate:${call.name}`,
+									summary,
+									signalName: ToolGateApprovalSignal.name,
+									signalKey,
+									createdAt,
+								});
+							} catch {
+								// best effort
+							}
+							recordAudit("ask", "approval_requested", summary);
+
+							return {
+								sleep: {
+									signals: [ToolGateApprovalSignal.key(signalKey)],
+									until: createdAt + policyDecision.approvalTimeoutMs,
+								},
+							};
 						}
-
-						// No decision yet: record pending gate approval and durably park before tool executes
-						const createdAt = api.now();
-						const summary = `${policyDecision.reason ?? `Approve execution of "${call.name}"`} args=${summarizeArgs(callArgs, options.extraRedactionPatterns)}`;
-						try {
-							auditStore?.upsertPendingGateApproval({
-								taskId: String(api.taskId),
-								tenantId,
-								userId,
-								conversationId: String(api.conversationId),
-								callId: call.id,
-								toolName: call.name,
-								action: `tool_gate:${call.name}`,
-								summary,
-								signalName: ToolGateApprovalSignal.name,
-								signalKey,
-								createdAt,
-							});
-						} catch {
-							// best effort
-						}
-						recordAudit("ask", "approval_requested", summary);
-
-						return {
-							sleep: {
-								signals: [ToolGateApprovalSignal.key(signalKey)],
-								until: createdAt + policyDecision.approvalTimeoutMs,
-							},
-						};
-					}
-
-					if (policyDecision.matchedRule) {
+					} else if (policyDecision.matchedRule) {
 						recordAudit("allow", "allowed", policyDecision.reason);
 					}
+
+					// 5. Generic tool-execution idempotency guard for `replay: "unsafe"` and mutating MCP tools
+					if (idempotencyLedger && shouldGuardIdempotency(call.name, callArgs)) {
+						const key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+						const claim = idempotencyLedger.claim<ToolExecutionResult>(key, api.now());
+						if (claim.kind === "committed") {
+							return { block: `${IDEMPOTENT_REPLAY_SENTINEL}:${key.argsHash}` };
+						}
+						if (claim.kind === "in_flight") {
+							const reason = `Idempotency guard: tool "${call.name}" (call "${call.id}") is already in_flight from a previous worker attempt; refusing duplicate execution to prevent double side effects. Inspect external state before retrying with a new call.`;
+							recordAudit("deny", "blocked", reason);
+							return { block: reason };
+						}
+					}
+
 					return undefined;
 				},
 
@@ -340,12 +390,65 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 						// best effort
 					}
 
+					const callArgs = (call.arguments ?? {}) as Record<string, unknown>;
+					const guardedForIdempotency = idempotencyLedger !== undefined && shouldGuardIdempotency(call.name, callArgs);
+
+					// 0. Short-circuit committed idempotent replay hit blocked in beforeTool with our internal sentinel
+					const isReplayHitSentinel =
+						guardedForIdempotency &&
+						(result.diagnostics ?? []).some(
+							(d) => d.code === "blocked" && typeof d.message === "string" && d.message.includes(IDEMPOTENT_REPLAY_SENTINEL),
+						);
+					if (isReplayHitSentinel && idempotencyLedger) {
+						const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+						const tenantId = meta?.tenant.tenantId ?? "default";
+						const key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+						const cached = idempotencyLedger.getCommitted<ToolExecutionResult>(key, api.now());
+						if (cached) {
+							return {
+								...cached,
+								isError: cached.isError === true,
+								diagnostics: [
+									...(cached.diagnostics ?? []),
+									{
+										severity: "info",
+										code: "idempotent_replay_hit",
+										message: `Returned cached committed result for tool "${call.name}" (call "${call.id}") without re-executing side effects.`,
+									},
+								],
+							};
+						}
+					}
+
+					const commitIdempotencyIfEligible = async (finalResult: ToolExecutionResult): Promise<void> => {
+						if (!guardedForIdempotency || !idempotencyLedger) return;
+						const diagCodes = (result.diagnostics ?? [])
+							.map((d) => d.code)
+							.filter((code): code is string => typeof code === "string");
+						// If the call never executed (blocked / invalid args / unavailable) or crashed mid-flight, do NOT commit.
+						if (diagCodes.some((c) => NON_EXECUTED_DIAGNOSTICS.has(c) || CRASH_INTERRUPTED_DIAGNOSTICS.has(c))) {
+							return;
+						}
+						try {
+							const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+							const tenantId = meta?.tenant.tenantId ?? "default";
+							const key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+							idempotencyLedger.commit(key, finalResult, api.now());
+						} catch {
+							// Best effort: ledger write failure must never discard an already-completed tool result
+						}
+					};
+
 					if (!result.output || result.output.length === 0) {
+						await commitIdempotencyIfEligible(result);
 						return undefined;
 					}
 
 					const textBlocks = result.output.filter((b) => b.type === "text");
-					if (textBlocks.length === 0) return undefined;
+					if (textBlocks.length === 0) {
+						await commitIdempotencyIfEligible(result);
+						return undefined;
+					}
 
 					let fullText = contentText(textBlocks);
 					let mutated = false;
@@ -382,25 +485,35 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 					// Nested calls (codemode scripts) hand their value to the script, not the transcript,
 					// so offloading their text would only litter the artifact store (secret redaction still applies!).
 					if (call.parent) {
-						if (!mutated) return undefined;
-						return {
+						if (!mutated) {
+							await commitIdempotencyIfEligible(result);
+							return undefined;
+						}
+						const nestedResult: ToolExecutionResult = {
 							...result,
 							output: [{ type: "text", text: fullText }, ...nonTextBlocks],
 							details: { ...existingDetails, ...extraDetails } as ToolExecutionResult["details"],
 							diagnostics: [...(result.diagnostics ?? []), ...extraDiagnostics],
 						};
+						await commitIdempotencyIfEligible(nestedResult);
+						return nestedResult;
 					}
 
 					// 2. 6KB Tool output cap + artifact offload
 					const totalBytes = Buffer.byteLength(fullText, "utf8");
 					if (totalBytes <= maxBytes) {
-						if (!mutated) return undefined;
-						return {
+						if (!mutated) {
+							await commitIdempotencyIfEligible(result);
+							return undefined;
+						}
+						const smallResult: ToolExecutionResult = {
 							...result,
 							output: [{ type: "text", text: fullText }, ...nonTextBlocks],
 							details: { ...existingDetails, ...extraDetails } as ToolExecutionResult["details"],
 							diagnostics: [...(result.diagnostics ?? []), ...extraDiagnostics],
 						};
+						await commitIdempotencyIfEligible(smallResult);
+						return smallResult;
 					}
 
 					const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
@@ -445,6 +558,7 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 						],
 					};
 
+					await commitIdempotencyIfEligible(shaped);
 					return shaped;
 				},
 			}),

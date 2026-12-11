@@ -1,8 +1,13 @@
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
-import type { LongTermMemory, MemoryService } from "../contracts/app-capabilities.js";
+import type { LongTermMemory, MemoryService, TelemetryStore } from "../contracts/app-capabilities.js";
 import type { PendingApproval } from "../contracts/harness-port.js";
 import type { TenantContext } from "../contracts/tenant-context.js";
+import {
+	formatFrozenSkillsIndex,
+	loadSkillCatalog,
+	type SkillFrontmatter,
+} from "../extensions/skills-loader.ext.js";
 import { formatMemoryLine, renderUntrustedMemoryBlock } from "../memory/sanitize.js";
 
 /**
@@ -207,6 +212,49 @@ export async function refreshFrozenCoreMemory(
 ): Promise<FrozenCoreMemoryPatch> {
 	const memories = await memory.getCoreMemory(tenant.tenantId, tenant.userId, options?.limit);
 	return buildFrozenCoreMemoryPatch(current, memories, nowMs);
+}
+
+export interface FrozenSkillsIndexPatch {
+	readonly changed: boolean;
+	readonly frozenSkillsIndex: string;
+}
+
+/**
+ * Pure helper to rebuild the frozen skills index (e.g. on conversation reset / compaction)
+ * so long-lived conversations pick up newly promoted or Skill-Dojo-disabled skills without
+ * mutating the prompt prefix mid-session.
+ *
+ * Idempotent and KV-cache friendly: returns `changed: false` when byte-identical to `current`.
+ */
+export function buildFrozenSkillsIndexPatch(
+	current: Pick<ConversationMetaState, "frozenSkillsIndex">,
+	skills: readonly SkillFrontmatter[],
+): FrozenSkillsIndexPatch {
+	const rendered = formatFrozenSkillsIndex(skills);
+	if (rendered === current.frozenSkillsIndex) {
+		return { changed: false, frozenSkillsIndex: current.frozenSkillsIndex };
+	}
+	return { changed: true, frozenSkillsIndex: rendered };
+}
+
+/**
+ * Loads the enabled skill catalog (filtering out Skill Dojo-disabled skills and optional profile tags)
+ * and builds the refresh patch (see `buildFrozenSkillsIndexPatch`).
+ */
+export async function refreshFrozenSkillsIndex(
+	telemetry: Pick<TelemetryStore, "listDisabledSkills">,
+	skillsDir: string,
+	tenantId: string,
+	current: Pick<ConversationMetaState, "frozenSkillsIndex">,
+	options?: { readonly skillTags?: readonly string[] },
+): Promise<FrozenSkillsIndexPatch> {
+	const disabledSkills = await telemetry.listDisabledSkills(tenantId);
+	let catalog = loadSkillCatalog(skillsDir, disabledSkills);
+	if (options?.skillTags && options.skillTags.length > 0) {
+		const wantedTags = new Set(options.skillTags.map((t) => t.toLowerCase()));
+		catalog = catalog.filter((skill) => skill.tags.some((tag) => wantedTags.has(tag.toLowerCase())));
+	}
+	return buildFrozenSkillsIndexPatch(current, catalog);
 }
 
 export function serializeTenantForDoc(tenant: TenantContext): ConversationMetaState["tenant"] {

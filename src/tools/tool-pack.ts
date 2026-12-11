@@ -15,6 +15,17 @@ import type { ToolPackDefinition } from "../harness/registry.js";
 
 const FORBIDDEN_TENANT_PARAM_KEYS = new Set(["tenantId", "tenant_id", "userId", "user_id"]);
 
+/** Tools that manage their own durable idempotency doc (exempt from the generic ledger). */
+const CUSTOM_IDEMPOTENCY_TOOLS = new Set<string>(["domain_mutate_record", "domain_request_approval"]);
+
+export function registerCustomIdempotencyTool(toolName: string): void {
+	CUSTOM_IDEMPOTENCY_TOOLS.add(toolName);
+}
+
+export function isCustomIdempotencyTool(toolName: string): boolean {
+	return CUSTOM_IDEMPOTENCY_TOOLS.has(toolName);
+}
+
 function assertNoTenantParamsInSchema(toolName: string, schema: object): void {
 	const props = (schema as { properties?: Record<string, unknown> }).properties;
 	if (!props || typeof props !== "object") return;
@@ -36,6 +47,8 @@ export interface TenantScopedToolConfig<
 	readonly description: string;
 	readonly parameters: TParameters;
 	readonly replay?: "safe" | "unsafe";
+	/** Set true when the tool manages its own durable idempotency doc (exempt from generic ledger). */
+	readonly customIdempotency?: boolean;
 	/** Who may call the tool. `["model"]` keeps it out of reach of codemode scripts (e.g. human-approval parks). */
 	readonly callers?: readonly ("model" | "tools")[];
 	readonly executionMode?: ToolExecutionMode;
@@ -72,6 +85,9 @@ export function createTenantScopedTool<
 	C extends JsonValue = JsonValue,
 >(config: TenantScopedToolConfig<TParameters, TDetails, C>): ToolRegistration<TParameters, TDetails, C> {
 	assertNoTenantParamsInSchema(config.name, config.parameters);
+	if (config.customIdempotency) {
+		CUSTOM_IDEMPOTENCY_TOOLS.add(config.name);
+	}
 
 	return defineTool<TParameters, TDetails, C>({
 		name: config.name,
