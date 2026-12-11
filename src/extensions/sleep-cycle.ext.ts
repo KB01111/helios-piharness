@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import { defineExtension, defineTask, type Extension, type Task } from "@earendil-works/pi-durable";
 import type { AppCapabilities } from "../contracts/app-capabilities.js";
+import type { FrictionEvalHarvester } from "../evals/harvester.js";
 import { ConversationMetaDoc, RunTelemetryDoc } from "../harness/app-documents.js";
 import { SimLog } from "../learning/sim-log.js";
 import { SkillDojo } from "../learning/skill-dojo.js";
 import { SkillForge } from "../learning/skill-forge.js";
-import { proposeSkillDrafts } from "../learning/skill-promotion.js";
+import { listProposedSkills, proposeSkillDrafts, sanitizeSkillName } from "../learning/skill-promotion.js";
 import { MemoryConsolidator, type ConsolidationGateConfig } from "../memory/consolidator.js";
 import { loadSkillCatalog } from "./skills-loader.ext.js";
 
@@ -52,6 +53,8 @@ export type SleepCycleResult = {
 		name: string;
 		workflowId?: string;
 	}[];
+	/** Number of high-friction episodes newly harvested into `<evalsDir>/staged/` this cycle. */
+	harvestedEvals?: number;
 };
 
 export interface SleepCycleRetryOptions {
@@ -76,6 +79,10 @@ export interface SleepCycleExtensionOptions {
 	readonly proposeSkills?: boolean;
 	/** Maximum NEW skill drafts written per cycle. Default: 5 */
 	readonly maxProposedSkillsPerCycle?: number;
+	/** Optional automated Friction-to-Eval harvester run during the learn phase. */
+	readonly harvester?: FrictionEvalHarvester;
+	/** Distill mined workflows into concrete SKILL.md drafts using `fastModel` when matching traces exist. Default: true. */
+	readonly distillSkills?: boolean;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -339,20 +346,62 @@ export function createSleepCycleExtension(options: SleepCycleExtensionOptions): 
 					tenantId,
 					runtime.now(),
 					catalog.map((s) => ({ name: s.name, registeredAt: skillRegisteredAt(s.filePath) })),
+					{ emitSimLog: false },
 				);
 
-				// SkillPromotion: persist mined workflows as DRAFTS (approval required to activate).
+				// SkillPromotion: optionally distill mined workflows with concrete traces, then persist as DRAFTS.
 				let proposedSkills: { name: string; workflowId?: string }[] = [];
 				if (options.proposeSkills !== false && mined.length > 0) {
 					try {
-						const proposal = proposeSkillDrafts(capabilities.skillsDir, mined, {
+						// Pre-filter BEFORE the bounded slice/distill: only workflows whose sanitized
+						// name is proposable (not active, not already proposed, not disabled/excluded)
+						// compete for the per-cycle fanout, so existing skills cannot starve new ones.
+						const maxNew = options.maxProposedSkillsPerCycle ?? 5;
+						const activeSkillNames = new Set(catalog.map((s) => s.name));
+						const alreadyProposed = new Set(listProposedSkills(capabilities.skillsDir));
+						const excludedNames = new Set<string>(evaluation.allDisabled);
+						const seenSafeNames = new Set<string>();
+						const proposable = mined.filter((wf) => {
+							const safe = sanitizeSkillName(wf.suggestedSkillName);
+							if (!safe || seenSafeNames.has(safe)) return false;
+							seenSafeNames.add(safe);
+							return (
+								!activeSkillNames.has(safe) &&
+								!activeSkillNames.has(wf.suggestedSkillName) &&
+								!alreadyProposed.has(safe) &&
+								!excludedNames.has(safe) &&
+								!excludedNames.has(wf.suggestedSkillName)
+							);
+						});
+						let draftsToPropose = proposable;
+						if (options.distillSkills !== false && userId) {
+							try {
+								const episodes = await capabilities.memory.listEpisodes(tenantId, userId, 60);
+								if (episodes.length > 0) {
+									draftsToPropose = await Promise.all(
+										proposable.slice(0, maxNew).map((wf) =>
+											skillForge.distillSkillDraft(wf, episodes, capabilities.fastModel, {
+												signal: context.abortSignal,
+											}),
+										),
+									);
+								}
+							} catch (error) {
+								if (context.abortSignal?.aborted) throw error;
+								warnings.push(`skill distillation failed: ${errorMessage(error)}`);
+							}
+						}
+						// Never write proposals after an abort: the surrounding catch rethrows
+						// when aborted, so the learn phase ends instead of proceeding to write.
+						context.abortSignal?.throwIfAborted();
+						const proposal = proposeSkillDrafts(capabilities.skillsDir, draftsToPropose, {
 							provenance: {
 								tenantId,
 								source: `sleep-cycle skill-forge (${mined.length} mined workflow(s))`,
 								proposedAt: runtime.now(),
 								taskId: taskKey,
 							},
-							maxNew: options.maxProposedSkillsPerCycle ?? 5,
+							maxNew,
 							excludeNames: evaluation.allDisabled,
 						});
 						proposedSkills = proposal.created.map((c) => ({
@@ -362,6 +411,21 @@ export function createSleepCycleExtension(options: SleepCycleExtensionOptions): 
 					} catch (error) {
 						if (context.abortSignal?.aborted) throw error;
 						warnings.push(`skill proposal failed: ${errorMessage(error)}`);
+					}
+				}
+
+				// Automated Friction-to-Eval Harvester (stages evolve-only candidate cases; never held_out)
+				let harvestedEvals = 0;
+				if (options.harvester) {
+					try {
+						const harvestReport = await options.harvester.harvest(tenantId, {
+							...(userId ? { userId } : {}),
+							signal: context.abortSignal,
+						});
+						harvestedEvals = harvestReport.harvested.length;
+					} catch (error) {
+						if (context.abortSignal?.aborted) throw error;
+						warnings.push(`eval harvesting failed: ${errorMessage(error)}`);
 					}
 				}
 
@@ -397,6 +461,7 @@ export function createSleepCycleExtension(options: SleepCycleExtensionOptions): 
 					allDisabledSkills: [...evaluation.allDisabled],
 					...(warnings.length > 0 ? { warnings } : {}),
 					...(proposedSkills.length > 0 ? { proposedSkills } : {}),
+					...(harvestedEvals > 0 ? { harvestedEvals } : {}),
 				};
 
 				await runtime.commit(async (tx) => {

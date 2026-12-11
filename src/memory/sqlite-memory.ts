@@ -20,6 +20,7 @@ import type {
 	PendingEpisodeScope,
 	RunTelemetryRecord,
 	SkillHealthMetric,
+	SkillRunOutcomeRecord,
 	TelemetryStore,
 	ToolInvocationMetric,
 	ToolTraceItem,
@@ -519,6 +520,7 @@ export class SqliteMemoryService implements MemoryService {
 	/**
 	 * Applies Cognee-style streaming utility feedback (`w' = clamp(w + alpha * (rating - w), 0, 1)`)
 	 * to in-scope memories so consistently helpful memories naturally outrank noisy ones.
+	 * Deduplicates memory IDs and, when `options.runId` is given, enforces idempotency on replay.
 	 */
 	async applyFeedback(
 		tenantId: string,
@@ -526,18 +528,36 @@ export class SqliteMemoryService implements MemoryService {
 		memoryIds: readonly string[],
 		rating: number,
 		alpha = 0.25,
+		options?: { readonly conversationId?: string; readonly runId?: string },
 	): Promise<number> {
-		if (memoryIds.length === 0) return 0;
+		const uniqueIds = Array.from(new Set(memoryIds.map((id) => id.trim()).filter((id) => id.length > 0)));
+		if (uniqueIds.length === 0) return 0;
 		const r = Math.max(0, Math.min(1, Number.isFinite(rating) ? rating : 0.5));
 		const a = Math.max(0.01, Math.min(1, Number.isFinite(alpha) ? alpha : 0.25));
 		return this.appDb.transaction(() => {
+			if (options?.runId) {
+				const inserted = this.stmt(
+					`INSERT OR IGNORE INTO memory_feedback_runs (
+						tenant_id, user_id, conversation_id, run_id, rating, memory_ids_json, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				).run(
+					tenantId,
+					userId,
+					options.conversationId ?? "",
+					options.runId,
+					r,
+					JSON.stringify(uniqueIds),
+					this.now(),
+				);
+				if (Number(inserted.changes) === 0) return 0;
+			}
 			const upd = this.stmt(
 				`UPDATE longterm_memories
 				 SET feedback_weight = MAX(0.0, MIN(1.0, feedback_weight + ? * (? - feedback_weight)))
 				 WHERE id = ? AND tenant_id = ? AND user_id = ? AND status != 'deleted'`,
 			);
 			let changed = 0;
-			for (const id of memoryIds) {
+			for (const id of uniqueIds) {
 				changed += Number(upd.run(a, r, id, tenantId, userId).changes);
 			}
 			return changed;
@@ -2641,6 +2661,37 @@ export class SqliteTelemetryStore implements TelemetryStore {
 			);
 	}
 
+	async recordSkillRunOutcome(outcome: SkillRunOutcomeRecord): Promise<void> {
+		this.appDb.transaction(() => {
+			const inserted = this.appDb.db
+				.prepare(
+					`INSERT OR IGNORE INTO skill_run_outcomes (
+						tenant_id, conversation_id, run_id, skill_name, degraded, friction_score, reason, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					outcome.tenantId,
+					outcome.conversationId,
+					outcome.runId,
+					outcome.skillName,
+					outcome.degraded ? 1 : 0,
+					outcome.frictionScore,
+					outcome.reason ?? null,
+					outcome.createdAt,
+				);
+			if (Number(inserted.changes) === 0) return;
+
+			this.upsertSkillMetric(
+				outcome.tenantId,
+				outcome.skillName,
+				"skill",
+				outcome.degraded,
+				outcome.durationMs ?? 0,
+				outcome.createdAt,
+			);
+		});
+	}
+
 	async listToolInvocations(tenantId: string, limit = 200): Promise<ToolInvocationMetric[]> {
 		const rows = this.appDb.db
 			.prepare(
@@ -2745,9 +2796,37 @@ export class SqliteTelemetryStore implements TelemetryStore {
 					disabled_reason: string | null;
 				}>);
 
+		const runOutcomeRows = this.appDb.db
+			.prepare(
+				`SELECT skill_name,
+				        COUNT(*) AS run_calls,
+				        SUM(CASE WHEN degraded = 0 THEN 1 ELSE 0 END) AS run_successes,
+				        SUM(CASE WHEN degraded = 1 THEN 1 ELSE 0 END) AS run_errors
+				 FROM skill_run_outcomes
+				 WHERE tenant_id = ?
+				 GROUP BY skill_name`,
+			)
+			.all(tenantId) as Array<{
+			skill_name: string;
+			run_calls: number;
+			run_successes: number;
+			run_errors: number;
+		}>;
+		const runOutcomesBySkill = new Map(
+			runOutcomeRows.map((r) => [
+				r.skill_name,
+				{
+					runCalls: Number(r.run_calls),
+					runSuccesses: Number(r.run_successes),
+					runErrors: Number(r.run_errors),
+				},
+			]),
+		);
+
 		return rows.map((row) => {
 			const calls = Number(row.calls);
 			const errors = Number(row.errors);
+			const runStats = row.kind === "skill" ? runOutcomesBySkill.get(row.name) : undefined;
 			return {
 				tenantId: row.tenant_id,
 				name: row.name,
@@ -2760,6 +2839,14 @@ export class SqliteTelemetryStore implements TelemetryStore {
 				lastUsedAt: Number(row.last_used_at),
 				disabled: row.disabled_reason !== null,
 				...(row.disabled_reason ? { disabledReason: row.disabled_reason } : {}),
+				...(runStats
+					? {
+							runCalls: runStats.runCalls,
+							runSuccesses: runStats.runSuccesses,
+							runErrors: runStats.runErrors,
+							runErrorRate: runStats.runCalls > 0 ? runStats.runErrors / runStats.runCalls : 0,
+						}
+					: {}),
 			};
 		});
 	}
@@ -2789,6 +2876,9 @@ export class SqliteTelemetryStore implements TelemetryStore {
 		} else {
 			this.appDb.db
 				.prepare("DELETE FROM disabled_skills WHERE tenant_id = ? AND skill_name = ?")
+				.run(tenantId, skillName);
+			this.appDb.db
+				.prepare("DELETE FROM skill_run_outcomes WHERE tenant_id = ? AND skill_name = ?")
 				.run(tenantId, skillName);
 			this.appDb.db
 				.prepare(

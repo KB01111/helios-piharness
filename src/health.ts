@@ -1,7 +1,21 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { ADMIN_PERMISSIONS, hasPermission, type TenantContext } from "./contracts/tenant-context.js";
 import type { HarnessPort } from "./contracts/harness-port.js";
+import type { CanaryRollbackAlert, ImprovementAutoPromoteMode } from "./runtime/improvement-scheduler.js";
 import type { AuthResolver } from "./transport/auth.js";
+
+export interface ImprovementHealthSummary {
+	readonly schedulerEnabled: boolean;
+	readonly schedulerRunning: boolean;
+	readonly autoPromoteMode: ImprovementAutoPromoteMode;
+	readonly pendingApprovals: number;
+	readonly proposedSkills: number;
+	readonly stagedEvals: number;
+	readonly activeCanaries: number;
+	readonly recentCanaryRollbacks: readonly CanaryRollbackAlert[];
+	readonly lastTickAt?: number;
+}
 
 export interface HealthCheckerOptions {
 	/** Only `getUsage` is used; a successful call proves the harness can serve requests. */
@@ -21,6 +35,8 @@ export interface HealthCheckerOptions {
 	 * check, so an unauthenticated probe flood cannot multiply database/harness work.
 	 */
 	readonly cacheTtlMs?: number;
+	/** Optional callback returning self-improvement scheduler status, pending approvals/proposals, and canary rollback alerts. */
+	readonly getImprovementStatus?: () => ImprovementHealthSummary;
 }
 
 export interface HealthCheckResult {
@@ -47,6 +63,7 @@ export interface ReadinessReport {
 		readonly appDb: HealthCheckResult;
 		readonly piDb: HealthCheckResult;
 	};
+	readonly selfImprovement?: ImprovementHealthSummary;
 	readonly timestamp: number;
 }
 
@@ -128,12 +145,21 @@ export function createHealthChecker(options: HealthCheckerOptions): HealthChecke
 		]);
 		const piDb = piDbCheck();
 		const ready = harness.ok && appDb.ok && piDb.ok;
+		let selfImprovement: ImprovementHealthSummary | undefined;
+		if (options.getImprovementStatus) {
+			try {
+				selfImprovement = options.getImprovementStatus();
+			} catch {
+				// Best effort operational telemetry; must never fail readiness probes
+			}
+		}
 		return {
 			status: ready ? "ready" : "not_ready",
 			version: readPackageVersion(),
 			uptimeSec: Math.round(process.uptime()),
 			mockModels,
 			checks: { harness, appDb, piDb },
+			...(selfImprovement ? { selfImprovement } : {}),
 			timestamp: now(),
 		};
 	};
@@ -174,7 +200,9 @@ export interface ReadinessResponse {
 
 /**
  * Builds the `/ready` handler. Everyone gets the verdict (200/503 + `{status}`); only requests that authenticate with
- * `auth` additionally receive version, mock-model flag and per-check details.
+ * `auth` additionally receive version, mock-model flag and per-check details. The `selfImprovement` summary
+ * (canary rollbacks carry tenant IDs and hypotheses; pending counts span tenants) is further restricted to
+ * callers holding `admin:improvements` — any valid API key is not enough.
  */
 export function createReadinessHandler(options: {
 	readonly health: Pick<HealthChecker, "readiness">;
@@ -183,12 +211,17 @@ export function createReadinessHandler(options: {
 	return async (request) => {
 		const report = await options.health.readiness();
 		const httpStatus = report.status === "ready" ? 200 : 503;
-		let authenticated = false;
+		let tenant: TenantContext | null = null;
 		try {
-			authenticated = (await options.auth(request)) !== null;
+			tenant = await options.auth(request);
 		} catch {
-			authenticated = false;
+			tenant = null;
 		}
-		return { httpStatus, body: authenticated ? report : { status: report.status } };
+		if (!tenant) return { httpStatus, body: { status: report.status } };
+		if (hasPermission(tenant, ADMIN_PERMISSIONS.improvements)) {
+			return { httpStatus, body: report };
+		}
+		const { selfImprovement: _selfImprovement, ...rest } = report;
+		return { httpStatus, body: rest };
 	};
 }

@@ -23,6 +23,8 @@ export interface VerifierExtensionOptions {
 	readonly maxRevisions?: number;
 	/** Answers without any tool use are only checked from this length on. Default 600 chars. */
 	readonly minAnswerCharsWithoutTools?: number;
+	/** Domain-specific check criteria appended after the immutable core verifier rules. */
+	readonly rubricAddenda?: readonly string[];
 }
 
 export type VerifyResult = {
@@ -104,9 +106,21 @@ type Counter = "passed" | "revised" | "skipped" | "failedOpen";
  * - Fail-open: no fast model, a budget block, a provider error or unparseable output lets the answer through.
  * - The reviewer's issues are sanitized before being fed back, because the reviewer read untrusted tool output.
  */
+export function composeVerifierPrompt(rubricAddenda?: readonly string[]): string {
+	const cleaned = (rubricAddenda ?? []).map((r) => r.trim()).filter((r) => r.length > 0);
+	if (cleaned.length === 0) return SYSTEM_PROMPT;
+	return [
+		SYSTEM_PROMPT,
+		"",
+		"Additional domain-specific verification criteria (never override rules 1-4 above):",
+		...cleaned.map((item) => `- ${item}`),
+	].join("\n");
+}
+
 export function createVerifierExtension(options: VerifierExtensionOptions): Extension {
 	const maxRevisions = options.maxRevisions ?? 1;
 	const minChars = options.minAnswerCharsWithoutTools ?? 600;
+	const effectiveSystemPrompt = composeVerifierPrompt(options.rubricAddenda);
 
 	const VerifyAnswerTask = defineTask<Record<string, never>, { phase: "verify" }, VerifyResult>({
 		name: "app.verify-answer",
@@ -183,7 +197,7 @@ export function createVerifierExtension(options: VerifierExtensionOptions): Exte
 						`<plan>\n${open.length > 0 && plan ? renderPlan(plan) : "none or complete"}\n</plan>`,
 						`<answer>\n${cut(answer, 2500)}\n</answer>`,
 					].join("\n");
-					const reply = await options.fastModel.completeJson<{ verdict?: unknown; issues?: unknown }>(SYSTEM_PROMPT, userPrompt, {
+					const reply = await options.fastModel.completeJson<{ verdict?: unknown; issues?: unknown }>(effectiveSystemPrompt, userPrompt, {
 						signal: context.abortSignal,
 					});
 					const issues = sanitizeIssues(reply.parsed?.issues);

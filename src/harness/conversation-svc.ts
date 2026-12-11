@@ -5,6 +5,7 @@ import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
 import {
 	AssistantEntry,
 	ProviderDoc,
+	UserEntry,
 	type Conversation,
 	type ConversationId,
 	type Cursor,
@@ -29,6 +30,9 @@ import type {
 	SideQuestionAnswer,
 	SignalDeliveryInput,
 	SignalDeliveryResult,
+	SpeculateConversationOptions,
+	SpeculateConversationResult,
+	SpeculativeBranchOutcome,
 	SubmissionHandle,
 	SubmitMessageInput,
 	TaskSettlementView,
@@ -62,10 +66,13 @@ import {
 	ConversationModeDoc,
 	type ConversationMetaState,
 	PendingApprovalsDoc,
+	VerifierDoc,
 	deserializeTenantFromDoc,
+	filterSkillCatalogByTags,
 	formatFrozenCoreMemory,
 	listApprovalsFromDoc,
 	refreshFrozenCoreMemory,
+	refreshFrozenSkillsIndex,
 	serializeTenantForDoc,
 } from "./app-documents.js";
 import type { HarnessRegistryManager } from "./registry.js";
@@ -184,13 +191,10 @@ export class ConversationService implements HarnessPort {
 		const frozenCoreMemory = formatFrozenCoreMemory(coreMemories);
 
 		const disabledSkills = await this.capabilities.telemetry.listDisabledSkills(effectiveTenant.tenantId);
-		let skillsCatalog = loadSkillCatalog(this.capabilities.skillsDir, disabledSkills);
-		if (profile?.skillTags && profile.skillTags.length > 0) {
-			const wantedTags = new Set(profile.skillTags.map((t) => t.toLowerCase()));
-			skillsCatalog = skillsCatalog.filter((skill) =>
-				skill.tags.some((tag) => wantedTags.has(tag.toLowerCase())),
-			);
-		}
+		const skillsCatalog = filterSkillCatalogByTags(
+			loadSkillCatalog(this.capabilities.skillsDir, disabledSkills),
+			profile?.skillTags,
+		);
 		const frozenSkillsIndex = formatFrozenSkillsIndex(skillsCatalog);
 
 		const requestedPacks = input.enabledToolPacks ?? profile?.allowedToolPacks;
@@ -456,6 +460,225 @@ export class ConversationService implements HarnessPort {
 		};
 	}
 
+	async speculateConversation(
+		conversationId: string,
+		options: SpeculateConversationOptions,
+	): Promise<SpeculateConversationResult> {
+		if (!options.candidates || options.candidates.length === 0) {
+			throw new ValidationError("speculateConversation requires at least one candidate");
+		}
+		// Reject duplicate effective candidate IDs up front (explicit duplicates, or an explicit
+		// id colliding with a generated `cand_N` for another slot) so winner lookup by index is unambiguous.
+		const effectiveCandidateIds = options.candidates.map((c, i) => c.id?.trim() || `cand_${i + 1}`);
+		const seenCandidateIds = new Set<string>();
+		for (const candidateId of effectiveCandidateIds) {
+			if (seenCandidateIds.has(candidateId)) {
+				throw new ValidationError(`Duplicate candidate id "${candidateId}" in speculateConversation`);
+			}
+			seenCandidateIds.add(candidateId);
+		}
+		if (options.tenant) {
+			validateTenantContext(options.tenant);
+			await this.assertConversationOwner(options.tenant, conversationId);
+		}
+		const baseConv = await this.requireConversation(conversationId);
+		const baseTranscript = await this.getTranscript(conversationId);
+		const forkEntryId = options.atEntryId ?? baseTranscript[baseTranscript.length - 1]?.id;
+		if (!forkEntryId) {
+			throw new ValidationError(`Conversation "${conversationId}" has no entries to fork from`);
+		}
+
+		const concurrency = Math.max(1, Math.min(16, Math.floor(options.concurrency ?? 3)));
+		// Retain candidateIndex alongside each outcome so the winner is resolved by index, never by
+		// re-matching a normalized candidate id against the options list.
+		const branchRecords: Array<{ readonly candidateIndex: number; readonly outcome: SpeculativeBranchOutcome } | undefined> =
+			new Array(options.candidates.length);
+
+		const runCandidate = async (index: number): Promise<void> => {
+			const candidate = options.candidates[index]!;
+			const candidateId = effectiveCandidateIds[index]!;
+			const forked = await this.forkConversation(conversationId, forkEntryId, {
+				...(options.tenant ? { tenant: options.tenant } : {}),
+				...(candidate.instructions !== undefined ? { instructions: candidate.instructions } : {}),
+				...(candidate.model ? { model: candidate.model } : {}),
+				...(candidate.maxTurns !== undefined ? { maxTurns: candidate.maxTurns } : {}),
+				...(candidate.enabledToolPacks ? { enabledToolPacks: candidate.enabledToolPacks } : {}),
+			});
+
+			// Delta is measured from the fork's own length at fork time — when forking at an earlier
+			// entry the fork transcript is shorter than the base transcript, so slicing by the base
+			// length would skip the branch's earliest new entries.
+			const forkConvId = parseId<ConversationId>(forked.conversationId, "conversationId");
+			const forkLengthBeforeSubmit = (await this.getTranscript(forked.conversationId)).length;
+			const verifierBefore = await this.harness.snapshot(VerifierDoc, forkConvId, BACKGROUND_CONTEXT);
+
+			const submission = await this.submitAndWait(
+				{
+					conversationId: forked.conversationId,
+					content: candidate.prompt,
+				},
+				options.signal,
+			);
+
+			const forkTranscript = await this.getTranscript(forked.conversationId);
+			const delta = forkTranscript.slice(forkLengthBeforeSubmit);
+			const toolCalls: string[] = [];
+			let toolErrors = 0;
+			for (const entry of delta) {
+				if (entry.role === "toolResult" && entry.toolName) {
+					toolCalls.push(entry.toolName);
+					if (entry.isError) toolErrors += 1;
+				}
+			}
+			const toolErrorRate = toolCalls.length > 0 ? toolErrors / toolCalls.length : 0;
+
+			const verifierDoc = await this.harness.snapshot(VerifierDoc, forkConvId, BACKGROUND_CONTEXT);
+			const verifierRevisions = Math.max(0, (verifierDoc?.revised ?? 0) - (verifierBefore?.revised ?? 0));
+			const verifierFailedOpenDelta = Math.max(
+				0,
+				(verifierDoc?.failedOpen ?? 0) - (verifierBefore?.failedOpen ?? 0),
+			);
+			// A verifier that failed open let the answer through unchecked — that is not a pass
+			// (the answer still stands; only the branch's verifierPassed flag changes).
+			const verifierPassed =
+				submission.status === "done" && verifierRevisions === 0 && verifierFailedOpenDelta === 0;
+
+			const baseOutcome = {
+				candidateId,
+				conversationId: forked.conversationId,
+				submission,
+				toolCalls,
+				toolErrors,
+				toolErrorRate,
+				verifierPassed,
+				verifierRevisions,
+			};
+
+			const defaultScore = (): number => {
+				let score = submission.status === "done" ? 100 : -100;
+				score -= toolErrorRate * 40;
+				score -= toolErrors * 5;
+				score += verifierPassed ? 20 : -15 * verifierRevisions;
+				score += (submission.answerText ?? "").trim().length > 0 ? 5 : -20;
+				return score;
+			};
+
+			const score = options.evaluator ? await options.evaluator(baseOutcome) : defaultScore();
+			branchRecords[index] = { candidateIndex: index, outcome: { ...baseOutcome, score, promoted: false } };
+		};
+
+		let cursor = 0;
+		const workerCount = Math.min(concurrency, options.candidates.length);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (cursor < options.candidates.length) {
+					const idx = cursor;
+					cursor += 1;
+					await runCandidate(idx);
+				}
+			}),
+		);
+
+		const completed = branchRecords.filter(
+			(r): r is { readonly candidateIndex: number; readonly outcome: SpeculativeBranchOutcome } => r !== undefined,
+		);
+		const ranked = [...completed].sort(
+			(a, b) =>
+				b.outcome.score - a.outcome.score ||
+				a.outcome.toolErrors - b.outcome.toolErrors ||
+				a.outcome.candidateId.localeCompare(b.outcome.candidateId),
+		);
+		const topRecord = ranked[0];
+		const top = topRecord?.outcome;
+		const topCandidateIndex = topRecord?.candidateIndex;
+
+		let promotedEntryId: string | undefined;
+		if (options.promoteWinner && top && top.submission.status === "done" && top.submission.answerEntryId) {
+			const winnerEntryId = parseId<EntryId>(top.submission.answerEntryId, "answerEntryId");
+			const winnerAnswer = await this.harness.commit(
+				(tx) => tx.entry(AssistantEntry, winnerEntryId),
+				BACKGROUND_CONTEXT,
+			);
+			const winnerCandidate =
+				topCandidateIndex !== undefined ? options.candidates[topCandidateIndex] : undefined;
+			const nowMs = this.now();
+			const promotedEntry = await baseConv.commit(async (tx) => {
+				if (winnerCandidate) {
+					await tx.appendEntry(UserEntry, baseConv.id, {
+						model: [{ role: "user", content: winnerCandidate.prompt, timestamp: nowMs }],
+					});
+				}
+				if (winnerAnswer?.model && winnerAnswer.model.length > 0) {
+					return tx.appendEntry(AssistantEntry, baseConv.id, {
+						model: [...winnerAnswer.model],
+					});
+				}
+				return tx.appendEntry(AssistantEntry, baseConv.id, {
+					model: [
+						{
+							role: "assistant",
+							content: [{ type: "text", text: top.submission.answerText ?? "" }],
+							api: "openai-responses",
+							provider: this.defaultModel.provider,
+							model: this.defaultModel.modelId,
+							usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+							stopReason: "stop",
+							timestamp: nowMs,
+						},
+					],
+				});
+			}, BACKGROUND_CONTEXT);
+			promotedEntryId = String(promotedEntry.id);
+		}
+
+		// Tag losing forks in ConversationMetaDoc metadata so downstream friction mining can distinguish them
+		for (const record of completed) {
+			const branch = record.outcome;
+			const isWinner = topCandidateIndex !== undefined && record.candidateIndex === topCandidateIndex;
+			try {
+				const forkConv = await this.harness.conversation(
+					parseId<ConversationId>(branch.conversationId, "conversationId"),
+					BACKGROUND_CONTEXT,
+				);
+				if (forkConv) {
+					await forkConv.commit(async (tx) => {
+						const doc = await tx.doc(ConversationMetaDoc, forkConv.id);
+						doc.tenant.metadata = {
+							...(doc.tenant.metadata ?? {}),
+							speculativeOutcome: isWinner ? "winner" : "loser",
+							speculativeParentId: conversationId,
+							speculativeCandidateId: branch.candidateId,
+							...(top ? { speculativeWinnerId: top.conversationId } : {}),
+						};
+					}, BACKGROUND_CONTEXT);
+				}
+			} catch {
+				// Best effort metadata tagging
+			}
+		}
+
+		const finalBranches = completed.map((record) =>
+			topCandidateIndex !== undefined &&
+			record.candidateIndex === topCandidateIndex &&
+			promotedEntryId !== undefined
+				? { ...record.outcome, promoted: true }
+				: record.outcome,
+		);
+		const winnerCompletedIndex =
+			topCandidateIndex !== undefined
+				? completed.findIndex((r) => r.candidateIndex === topCandidateIndex)
+				: -1;
+		const winner = winnerCompletedIndex >= 0 ? finalBranches[winnerCompletedIndex] : undefined;
+
+		return {
+			baseConversationId: conversationId,
+			forkEntryId,
+			...(winner ? { winner } : {}),
+			branches: finalBranches,
+			...(promotedEntryId ? { promotedEntryId } : {}),
+		};
+	}
+
 	async submit(input: SubmitMessageInput): Promise<SubmissionHandle> {
 		const conv = await this.requireConversation(input.conversationId);
 		const submission = await conv.submit(
@@ -544,19 +767,38 @@ export class ConversationService implements HarnessPort {
 
 	/**
 	 * Reset and compaction already rewrite the visible history (so the prompt-cache prefix is rebuilt anyway):
-	 * the cheapest moment to pick up memories consolidated since the conversation started. A no-op when the
-	 * rendered core memory is unchanged, and never allowed to fail the reset/compaction itself.
+	 * the cheapest moment to pick up memories consolidated and skills promoted/disabled since the conversation
+	 * started. A no-op when both rendered sections are byte-identical, and never allowed to fail reset/compaction.
 	 */
 	private async refreshFrozenCore(conv: Conversation): Promise<void> {
 		try {
 			const meta = await this.harness.snapshot(ConversationMetaDoc, conv.id, BACKGROUND_CONTEXT);
 			if (!meta) return;
-			const patch = await refreshFrozenCoreMemory(this.capabilities.memory, meta.tenant, meta, this.now());
-			if (!patch.changed) return;
+			const memoryTenant = {
+				tenantId: meta.tenant.tenantId,
+				userId: meta.memoryUserId || meta.tenant.userId,
+			};
+			const profile = meta.profile ? this.profileRegistry?.get(meta.profile) : undefined;
+			const [corePatch, skillsPatch] = await Promise.all([
+				refreshFrozenCoreMemory(this.capabilities.memory, memoryTenant, meta, this.now()),
+				refreshFrozenSkillsIndex(
+					this.capabilities.telemetry,
+					this.capabilities.skillsDir,
+					meta.tenant.tenantId,
+					meta,
+					profile?.skillTags !== undefined ? { skillTags: profile.skillTags } : undefined,
+				),
+			]);
+			if (!corePatch.changed && !skillsPatch.changed) return;
 			await conv.commit(async (tx) => {
 				const doc = await tx.doc(ConversationMetaDoc, conv.id);
-				doc.frozenCoreMemory = patch.frozenCoreMemory;
-				doc.frozenCoreMemoryAt = patch.frozenCoreMemoryAt;
+				if (corePatch.changed) {
+					doc.frozenCoreMemory = corePatch.frozenCoreMemory;
+					doc.frozenCoreMemoryAt = corePatch.frozenCoreMemoryAt;
+				}
+				if (skillsPatch.changed) {
+					doc.frozenSkillsIndex = skillsPatch.frozenSkillsIndex;
+				}
 			}, BACKGROUND_CONTEXT);
 		} catch (error) {
 			this.logger.warn("frozen_core_memory_refresh_failed", {

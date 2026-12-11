@@ -72,6 +72,8 @@ export interface RecordedModelRequest {
 	readonly leadingSystemSections?: Readonly<Record<string, string | null>>;
 	/** Names of currently active tools offered to the model. */
 	readonly offeredToolNames: readonly string[];
+	/** Descriptions of currently active tools offered to the model. */
+	readonly offeredToolDescriptions?: Readonly<Record<string, string>>;
 	/** Total messages sent to the model. */
 	readonly messageCount: number;
 	/** Last user message text (if present). */
@@ -170,7 +172,12 @@ function recordTranscriptRequest(
 	const leading = context.messages[0]?.role === "system" ? (context.messages[0] as SystemMessage) : undefined;
 	const leadingSystemPrompt = leading ? getSystemMessageText(leading) : "";
 	const effectiveSystemPrompt = getCurrentSystemPrompt(context.messages);
-	const offeredToolNames = getCurrentTools(context.messages).map((t) => t.name);
+	const currentTools = getCurrentTools(context.messages);
+	const offeredToolNames = currentTools.map((t) => t.name);
+	const offeredToolDescriptions: Record<string, string> = {};
+	for (const tool of currentTools) {
+		offeredToolDescriptions[tool.name] = tool.description;
+	}
 	const lastUserText = extractLastUserText(context.messages);
 
 	return {
@@ -183,6 +190,7 @@ function recordTranscriptRequest(
 		systemMessageCount: systemMessages.length,
 		...(leading?.sections ? { leadingSystemSections: { ...leading.sections } } : {}),
 		offeredToolNames,
+		offeredToolDescriptions,
 		messageCount: context.messages.length,
 		...(lastUserText !== undefined ? { lastUserText } : {}),
 	};

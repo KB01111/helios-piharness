@@ -7,6 +7,8 @@ import { createHealthChecker, createReadinessHandler } from "./health.js";
 import {
 	bootstrapHarness,
 	FallbackFileSearchService,
+	listProposedSkills,
+	listStagedEvals,
 	LocalWorkspaceFileSearchService,
 	XerjFileSearchService,
 	type BootstrappedHarness,
@@ -114,12 +116,36 @@ async function main(): Promise<void> {
 		},
 		piDbPath: config.piDbPath,
 		useMockModels: config.useMockModels,
+		...(activeRuntime.improvementScheduler
+			? {
+					getImprovementStatus: () => {
+						const sched = activeRuntime.improvementScheduler!.status();
+						return {
+							schedulerEnabled: sched.enabled,
+							schedulerRunning: sched.running,
+							autoPromoteMode: sched.autoPromoteMode,
+							pendingApprovals: sched.pendingApprovals,
+							proposedSkills: listProposedSkills(config.skillsDir).length,
+							stagedEvals: listStagedEvals(config.evalsDir).length,
+							activeCanaries: sched.activeCanaries,
+							recentCanaryRollbacks: sched.recentCanaryRollbacks,
+							...(sched.lastTickAt !== undefined ? { lastTickAt: sched.lastTickAt } : {}),
+						};
+					},
+				}
+			: {}),
 	});
 	const readiness = createReadinessHandler({ health, auth });
 	const app = createHttpServer(activeRuntime.harness, {
 		logger,
 		auth,
 		...(activeRuntime.improvements ? { improvements: activeRuntime.improvements } : {}),
+		simLog: activeRuntime.simLog,
+		skillDojo: activeRuntime.skillDojo,
+		skillsDir: config.skillsDir,
+		evalsDir: config.evalsDir,
+		lessonLedger: activeRuntime.lessonLedger,
+		...(activeRuntime.improvementScheduler ? { improvementScheduler: activeRuntime.improvementScheduler } : {}),
 		...(config.webhookSecret
 			? {
 					webhook: {
