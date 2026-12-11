@@ -460,6 +460,16 @@ const MIGRATIONS: readonly Migration[] = [
 				ON improvement_lessons (tenant_id, target, win_count DESC, updated_at DESC);
 		`,
 	},
+	{
+		version: 8,
+		name: "separate_cautionary_lesson_text",
+		// Winning guidance (`lesson`) and cautionary/reverted guidance must not overwrite each
+		// other on the same failure-pattern row; cautionary text lives in its own column.
+		sql: `-- cautionary_lesson column added via ensureColumn below (idempotent)`,
+		run: (db: DatabaseSync) => {
+			ensureColumn(db, "improvement_lessons", "cautionary_lesson", "TEXT NOT NULL DEFAULT ''");
+		},
+	},
 ];
 
 /**

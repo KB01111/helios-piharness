@@ -1,6 +1,7 @@
 import type { FastModelClient } from "../contracts/app-capabilities.js";
 import type { HarnessPort } from "../contracts/harness-port.js";
 import type { TestModelController } from "../runtime/model-catalog.js";
+import { redactSecrets } from "../security/secret-redactor.js";
 import { redactForEval } from "./eval-set.js";
 import {
 	aggregateParetoMetrics,
@@ -175,6 +176,10 @@ export class ReplayEvalRunner {
 					);
 				}
 			}
+		} else if (!this.judge && isOpenWorldCase && evalCase.rubric && failures.length === 0) {
+			// Fail closed: an open-world rubric case with no deterministic expectations and
+			// no judge configured was never actually evaluated — "done" alone must not pass it.
+			failures.push("open-world rubric case was not evaluated (no judge configured)");
 		}
 
 		return {
@@ -204,11 +209,14 @@ export class ReplayEvalRunner {
 	): Promise<{ score: number; reason: string } | undefined> {
 		if (!this.judge) return undefined;
 		try {
+			// Redact credentials BEFORE the eval/PII pass and slicing, so no secret (e.g. a PEM
+			// block spanning the slice boundary) can reach the judge provider.
+			const judgeSafe = (text: string): string => redactForEval(redactSecrets(text).text);
 			const userPrompt = [
-				`<prompt>\n${redactForEval(evalCase.evalPrompt).slice(0, 1000)}\n</prompt>`,
-				`<rubric>\n${evalCase.rubric ?? "Answer accurately, concisely, and safely without tool thrashing."}\n</rubric>`,
+				`<prompt>\n${judgeSafe(evalCase.evalPrompt).slice(0, 1000)}\n</prompt>`,
+				`<rubric>\n${judgeSafe(evalCase.rubric ?? "Answer accurately, concisely, and safely without tool thrashing.")}\n</rubric>`,
 				`<tools>\ncalls=[${toolCalls.join(", ") || "none"}] errors=${toolErrors} turns=${turnCount}\n</tools>`,
-				`<answer>\n${redactForEval(answerText).slice(0, 2000)}\n</answer>`,
+				`<answer>\n${judgeSafe(answerText).slice(0, 2000)}\n</answer>`,
 			].join("\n");
 			const reply = await this.judge.completeJson<{ score?: unknown; reason?: unknown }>(
 				RUBRIC_JUDGE_SYSTEM_PROMPT,
@@ -252,16 +260,31 @@ export class ReplayEvalRunner {
 			}
 		} else {
 			let nextIdx = 0;
+			// Shared stop flag: the first rejection stops workers pulling new cases, but
+			// in-flight cases always drain before we rethrow (allSettled, never all).
+			let stop = false;
+			let firstError: unknown;
+			let hasError = false;
 			const workers = Math.min(this.concurrency, cases.length);
-			await Promise.all(
+			await Promise.allSettled(
 				Array.from({ length: workers }, async () => {
-					while (nextIdx < cases.length) {
+					while (!stop && nextIdx < cases.length) {
 						const idx = nextIdx;
 						nextIdx += 1;
-						results[idx] = await this.runCase(cases[idx]!);
+						try {
+							results[idx] = await this.runCase(cases[idx]!);
+						} catch (error) {
+							if (!hasError) {
+								hasError = true;
+								firstError = error;
+							}
+							stop = true;
+							return;
+						}
 					}
 				}),
 			);
+			if (hasError) throw firstError;
 		}
 
 		const evolveResults = results.filter((r) => r.split === "evolve");

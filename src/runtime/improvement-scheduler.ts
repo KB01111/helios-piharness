@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { EvalCase } from "../evals/types.js";
-import { loadEvalSet } from "../evals/eval-set.js";
+import { isEvalCaseVisibleToTenant, loadEvalSet } from "../evals/eval-set.js";
 import { listStagedEvals, type FrictionEvalHarvester } from "../evals/harvester.js";
 import type { ImprovementRecord } from "../learning/self-improve/improvement-store.js";
 import type { ImprovementService } from "../learning/self-improve/service.js";
@@ -309,14 +309,29 @@ export class ImprovementScheduler {
 		return Array.from(tenants).sort();
 	}
 
-	private countNewHighFrictionEpisodes(tenantId: string, sinceMs: number, minFrictionScore: number): number {
-		const row = this.options.appDb.db
+	private listNewHighFrictionEpisodeIds(tenantId: string, sinceMs: number, minFrictionScore: number): string[] {
+		const rows = this.options.appDb.db
 			.prepare(
-				`SELECT COUNT(*) AS cnt FROM midterm_episodes
+				`SELECT id FROM midterm_episodes
 				 WHERE tenant_id = ? AND friction_score >= ? AND created_at > ?`,
 			)
-			.get(tenantId, minFrictionScore, sinceMs) as { cnt: number };
-		return Number(row?.cnt ?? 0);
+			.all(tenantId, minFrictionScore, sinceMs) as Array<{ id: string }>;
+		return rows.map((r) => r.id);
+	}
+
+	/**
+	 * Distinct new-episode count since `sinceMs`: DB episode ids unioned with staged
+	 * episode ids (the same episode must never count twice — it appears in both once
+	 * harvested). Legacy staged records with an empty episodeId each count once by file id.
+	 */
+	private countNewDistinctEpisodes(tenantId: string, sinceMs: number, minFrictionScore: number): number {
+		const ids = new Set<string>(this.listNewHighFrictionEpisodeIds(tenantId, sinceMs, minFrictionScore));
+		for (const staged of listStagedEvals(this.options.evalsDir, tenantId)) {
+			if (staged.meta.harvestedAt <= sinceMs) continue;
+			if (staged.meta.episodeId) ids.add(staged.meta.episodeId);
+			else ids.add(`staged:${staged.id}`);
+		}
+		return ids.size;
 	}
 
 	private isWithinDailyCostCap(tenantId: string): boolean {
@@ -367,12 +382,9 @@ export class ImprovementScheduler {
 			}
 
 			const lastRunAt = this.markers.getLastCompletedAt(tenantId);
-			const newEpisodes = this.countNewHighFrictionEpisodes(tenantId, lastRunAt, minFriction);
-			const newStaged = listStagedEvals(this.options.evalsDir, tenantId).filter(
-				(s) => s.meta.harvestedAt > lastRunAt,
-			).length;
+			const newCount = this.countNewDistinctEpisodes(tenantId, lastRunAt, minFriction);
 
-			if (newEpisodes + newStaged < minNew) {
+			if (newCount < minNew) {
 				skippedThreshold.push(tenantId);
 				continue;
 			}
@@ -388,12 +400,18 @@ export class ImprovementScheduler {
 			}
 
 			this.inFlight.add(tenantId);
+			// Watermark BEFORE harvesting/collecting: episodes created during the run have
+			// created_at > watermark and are counted by the next tick, never lost.
+			const watermark = this.now();
 			try {
 				if (this.options.harvester) {
 					await this.options.harvester.harvest(tenantId);
 				}
 
-				const { cases: activeCases } = loadEvalSet(path.join(this.options.evalsDir, "cases"));
+				// Tenant isolation: only this tenant's own cases plus explicitly shared
+				// fixtures may be replayed under this tenant's identity.
+				const { cases: allActiveCases } = loadEvalSet(path.join(this.options.evalsDir, "cases"));
+				const activeCases = allActiveCases.filter((c) => isEvalCaseVisibleToTenant(c, tenantId));
 				const staged = listStagedEvals(this.options.evalsDir, tenantId);
 				// Combine committed eval cases (including held_out) with staged evolve-only cases (deduped by id)
 				const seenIds = new Set(activeCases.map((c) => c.id));
@@ -442,7 +460,7 @@ export class ImprovementScheduler {
 				}
 
 				this.failures.delete(tenantId);
-				this.markers.complete(tenantId, this.now());
+				this.markers.complete(tenantId, watermark);
 			} catch (error) {
 				this.markers.release(tenantId);
 				this.recordFailure(tenantId);

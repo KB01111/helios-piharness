@@ -94,8 +94,12 @@ export function lintAddendum(
 	if (text.length === 0) problems.push("addendum is empty");
 	if (text.length > cap) problems.push(`addendum is ${text.length} chars, over the ${cap} cap`);
 
-	if (target === "tool-guidance" && options?.toolName !== undefined) {
-		if (!SAFE_TOOL_NAME_PATTERN.test(options.toolName)) {
+	if (target === "tool-guidance") {
+		// Tool guidance is appended to one specific tool's description, so a missing or
+		// malformed toolName makes the addendum undeliverable — always a lint problem.
+		if (options?.toolName === undefined || options.toolName.trim().length === 0) {
+			problems.push("tool-guidance target requires a toolName");
+		} else if (!SAFE_TOOL_NAME_PATTERN.test(options.toolName)) {
 			problems.push(`invalid toolName "${options.toolName}"`);
 		}
 	}

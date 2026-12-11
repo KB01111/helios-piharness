@@ -7,10 +7,26 @@ import { BASELINE_PERMISSIONS } from "../contracts/tenant-context.js";
 import type { AppDatabase } from "../memory/db.js";
 import { sanitizeMemoryText } from "../memory/sanitize.js";
 import { redactSecrets } from "../security/secret-redactor.js";
-import { buildEvalCaseFromTranscript, EvalSetError, loadEvalSet, parseEvalCase, redactForEval } from "./eval-set.js";
+import {
+	buildEvalCaseFromTranscript,
+	EvalSetError,
+	isEvalCaseVisibleToTenant,
+	loadEvalSet,
+	parseEvalCase,
+	redactForEval,
+} from "./eval-set.js";
 import type { EvalCase, EvalSplit } from "./types.js";
 
 export const STAGED_EVALS_DIRNAME = "staged";
+
+/** Bounded keyset-pagination scan budget for one harvest run (pages of `limit` episodes). */
+const MAX_HARVEST_PAGES = 10;
+
+interface EpisodeCursor {
+	readonly frictionScore: number;
+	readonly createdAt: number;
+	readonly id: string;
+}
 
 const HIGH_SIGNAL_FRICTION_KINDS: ReadonlySet<FrictionSignalKind> = new Set([
 	"user_correction",
@@ -86,7 +102,7 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 }
 
 function resolveSafeStagedPath(evalsDir: string, id: string): string {
-	if (!SAFE_ID_PATTERN.test(id)) {
+	if (!SAFE_ID_PATTERN.test(id) || path.basename(id) !== id) {
 		throw new EvalSetError(`Invalid staged eval id "${id}"`);
 	}
 	const root = path.resolve(stagedRoot(evalsDir));
@@ -97,11 +113,28 @@ function resolveSafeStagedPath(evalsDir: string, id: string): string {
 	return full;
 }
 
+/** Resolves `<evalsDir>/cases/<id>.json` and asserts it sits directly under the cases root. */
+function resolveSafeCasePath(evalsDir: string, id: string): string {
+	if (!SAFE_ID_PATTERN.test(id) || path.basename(id) !== id) {
+		throw new EvalSetError(`Invalid eval case id "${id}"`);
+	}
+	const root = path.resolve(casesRoot(evalsDir));
+	const full = path.resolve(root, `${id}.json`);
+	if (path.dirname(full) !== root) {
+		throw new EvalSetError(`Refusing eval case path outside root: "${id}"`);
+	}
+	return full;
+}
+
 function parseStagedFile(filePath: string): StagedEvalRecord | undefined {
 	const raw: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
 	if (typeof raw !== "object" || raw === null) return undefined;
 	const envelope = raw as { evalCase?: unknown; meta?: unknown };
 	const evalCase = parseEvalCase(envelope.evalCase ?? raw, path.basename(filePath));
+	// Bind filename to in-file id: a staged file whose name disagrees with its case id is
+	// rejected (undefined) so listing/promotion can never act on a mismatched identity.
+	const filenameId = path.basename(filePath).replace(/\.json$/u, "");
+	if (filenameId !== evalCase.id) return undefined;
 	const meta = envelope.meta as StagedEvalMetadata | undefined;
 	return {
 		id: evalCase.id,
@@ -159,9 +192,18 @@ export function promoteStagedEval(
 	id: string,
 	split: EvalSplit = "evolve",
 ): { readonly id: string; readonly split: EvalSplit; readonly filePath: string; readonly evalCase: EvalCase } {
+	// Destination identity is the validated requested id (never a mismatched in-file id):
+	// getStagedEval resolves via the safe staged path, and parseStagedFile refuses files
+	// whose basename != in-file case id, so staged.id === id here by construction.
+	if (!SAFE_ID_PATTERN.test(id) || path.basename(id) !== id) {
+		throw new EvalSetError(`Invalid staged eval id "${id}"`);
+	}
 	const staged = getStagedEval(evalsDir, id);
 	if (!staged) {
 		throw new EvalSetError(`Staged eval "${id}" not found`);
+	}
+	if (staged.id !== id || staged.evalCase.id !== id) {
+		throw new EvalSetError(`Refusing to promote staged eval "${id}": in-file case id "${staged.evalCase.id}" differs`);
 	}
 	// Re-screen for prompt injection before promoting to active eval cases
 	const screen = sanitizeMemoryText(staged.evalCase.evalPrompt, { maxChars: 2000 });
@@ -169,18 +211,38 @@ export function promoteStagedEval(
 		throw new EvalSetError(`Refusing to promote staged eval "${id}": prompt-injection screen flagged (${screen.reasons.join(", ")})`);
 	}
 
+	// Promotion keeps the case private by default: tenant is unchanged and no
+	// `visibility: "shared"` is granted implicitly (undefined == private).
 	const promotedCase: EvalCase = {
 		...staged.evalCase,
 		split,
 	};
-	const targetDir = casesRoot(evalsDir);
-	const targetPath = path.join(targetDir, `${staged.id}.json`);
+	const targetPath = resolveSafeCasePath(evalsDir, id);
 	if (fs.existsSync(targetPath)) {
-		throw new EvalSetError(`Eval case "${staged.id}" already exists in active cases`);
+		// Retry-after-partial-promote: a previous attempt may have written the target and
+		// crashed before removing the staged file (or vice versa). If the existing target is
+		// exactly this promotion, treat it as already promoted and just clean up staging.
+		let existing: EvalCase | undefined;
+		try {
+			existing = parseEvalCase(JSON.parse(fs.readFileSync(targetPath, "utf8")) as unknown, `${id}.json`);
+		} catch {
+			existing = undefined;
+		}
+		const isExactRetry =
+			existing !== undefined &&
+			existing.id === promotedCase.id &&
+			existing.split === promotedCase.split &&
+			existing.evalPrompt === promotedCase.evalPrompt &&
+			existing.tenant.tenantId === promotedCase.tenant.tenantId;
+		if (!isExactRetry) {
+			throw new EvalSetError(`Eval case "${promotedCase.id}" already exists in active cases`);
+		}
+		fs.rmSync(staged.filePath, { force: true });
+		return { id: promotedCase.id, split, filePath: targetPath, evalCase: existing! };
 	}
 	writeJsonAtomic(targetPath, promotedCase);
 	fs.rmSync(staged.filePath, { force: true });
-	return { id: staged.id, split, filePath: targetPath, evalCase: promotedCase };
+	return { id: promotedCase.id, split, filePath: targetPath, evalCase: promotedCase };
 }
 
 export function deleteStagedEval(evalsDir: string, id: string): boolean {
@@ -257,7 +319,20 @@ export class FrictionEvalHarvester {
 		this.now = options.now ?? (() => Date.now());
 	}
 
-	private loadCandidateEpisodes(tenantId: string, userId?: string, limit = 100): Promise<MidTermEpisode[]> {
+	/**
+	 * Loads one page of candidate episodes in stable order
+	 * (`friction_score DESC, created_at DESC, id DESC`) with a keyset cursor on that triple.
+	 * No friction/consolidated SQL filter: eligibility (score threshold OR high-signal kind,
+	 * including consolidated episodes) is decided solely by `qualifiesForHarvest`, and
+	 * already-harvested episodes are skipped by episodeId, so a page full of duplicates can
+	 * never starve later eligible episodes — callers keep paging until quota or budget ends.
+	 */
+	private async loadEpisodePage(
+		tenantId: string,
+		userId: string | undefined,
+		pageSize: number,
+		cursor: EpisodeCursor | undefined,
+	): Promise<{ readonly episodes: MidTermEpisode[]; readonly nextCursor?: EpisodeCursor }> {
 		if (this.appDb) {
 			type Row = {
 				id: string;
@@ -273,58 +348,74 @@ export class FrictionEvalHarvester {
 				consolidated: number;
 				created_at: number;
 			};
-			const rows = userId
-				? (this.appDb.db
-						.prepare(
-							`SELECT * FROM midterm_episodes
-							 WHERE tenant_id = ? AND user_id = ? AND (friction_score >= ? OR consolidated = 0)
-							 ORDER BY friction_score DESC, created_at DESC
-							 LIMIT ?`,
-						)
-						.all(tenantId, userId, this.minFrictionScore, limit) as Row[])
-				: (this.appDb.db
-						.prepare(
-							`SELECT * FROM midterm_episodes
-							 WHERE tenant_id = ? AND (friction_score >= ? OR consolidated = 0)
-							 ORDER BY friction_score DESC, created_at DESC
-							 LIMIT ?`,
-						)
-						.all(tenantId, this.minFrictionScore, limit) as Row[]);
-			return Promise.resolve(
-				rows.map((row) => ({
-					id: row.id,
-					tenantId: row.tenant_id,
-					userId: row.user_id,
-					conversationId: row.conversation_id,
-					runId: row.run_id,
-					userMessage: row.user_message,
-					assistantSummary: row.assistant_summary,
-					toolTrace: JSON.parse(row.tool_trace_json),
-					frictionSignals: JSON.parse(row.friction_signals_json),
-					frictionScore: Number(row.friction_score),
-					consolidated: Number(row.consolidated) === 1,
-					createdAt: Number(row.created_at),
-				})),
-			);
+			const where: string[] = ["tenant_id = ?"];
+			const params: Array<string | number> = [tenantId];
+			if (userId) {
+				where.push("user_id = ?");
+				params.push(userId);
+			}
+			if (cursor) {
+				where.push(
+					"(friction_score < ? OR (friction_score = ? AND created_at < ?) OR (friction_score = ? AND created_at = ? AND id < ?))",
+				);
+				params.push(cursor.frictionScore, cursor.frictionScore, cursor.createdAt, cursor.frictionScore, cursor.createdAt, cursor.id);
+			}
+			const rows = this.appDb.db
+				.prepare(
+					`SELECT * FROM midterm_episodes
+					 WHERE ${where.join(" AND ")}
+					 ORDER BY friction_score DESC, created_at DESC, id DESC
+					 LIMIT ?`,
+				)
+				.all(...params, pageSize) as Row[];
+			const episodes: MidTermEpisode[] = rows.map((row) => ({
+				id: row.id,
+				tenantId: row.tenant_id,
+				userId: row.user_id,
+				conversationId: row.conversation_id,
+				runId: row.run_id,
+				userMessage: row.user_message,
+				assistantSummary: row.assistant_summary,
+				toolTrace: JSON.parse(row.tool_trace_json),
+				frictionSignals: JSON.parse(row.friction_signals_json),
+				frictionScore: Number(row.friction_score),
+				consolidated: Number(row.consolidated) === 1,
+				createdAt: Number(row.created_at),
+			}));
+			const last = rows[rows.length - 1];
+			const nextCursor =
+				rows.length === pageSize && last
+					? { frictionScore: Number(last.friction_score), createdAt: Number(last.created_at), id: last.id }
+					: undefined;
+			return { episodes, ...(nextCursor ? { nextCursor } : {}) };
 		}
-		if (this.memory && userId) {
-			return this.memory.listEpisodes(tenantId, userId, limit);
+		// Memory fallback has no keyset cursor: serve a single bounded fetch (first page only).
+		if (!cursor && this.memory && userId) {
+			const episodes = await this.memory.listEpisodes(tenantId, userId, pageSize);
+			return { episodes };
 		}
-		return Promise.resolve([]);
+		return { episodes: [] };
 	}
 
-	async harvest(tenantId: string, options?: { readonly userId?: string; readonly limit?: number }): Promise<HarvestReport> {
+	async harvest(
+		tenantId: string,
+		options?: { readonly userId?: string; readonly limit?: number; readonly signal?: AbortSignal },
+	): Promise<HarvestReport> {
 		const harvested: StagedEvalRecord[] = [];
 		const skipped: Array<{ episodeId: string; reason: string }> = [];
+		const signal = options?.signal;
 
 		const existingStaged = listStagedEvals(this.evalsDir, tenantId);
 		const existingHashes = new Set<string>(existingStaged.map((s) => s.meta.promptHash));
 		const existingEpisodeIds = new Set<string>(existingStaged.map((s) => s.meta.episodeId).filter(Boolean));
 
-		// Also deduplicate against active committed eval cases
+		// Also deduplicate against active committed eval cases visible to this tenant
+		// (its own cases plus explicitly shared fixtures; another tenant's private case
+		// must not block this tenant's identical prompt).
 		try {
 			const active = loadEvalSet(casesRoot(this.evalsDir));
 			for (const c of active.cases) {
+				if (!isEvalCaseVisibleToTenant(c, tenantId)) continue;
 				existingHashes.add(normalizePromptHash(c.evalPrompt));
 			}
 		} catch {
@@ -332,138 +423,214 @@ export class FrictionEvalHarvester {
 		}
 
 		let tenantStagedCount = existingStaged.length;
-		const episodes = await this.loadCandidateEpisodes(tenantId, options?.userId, options?.limit ?? 100);
+		// `limit` is the page size (semantics preserved); keyset pagination keeps scanning
+		// pages (bounded by MAX_HARVEST_PAGES) until the per-run quota, the tenant cap, or
+		// episode exhaustion — a first page of duplicates no longer starves later episodes.
+		const pageSize = Math.max(1, Math.floor(options?.limit ?? 100));
+		let cursor: EpisodeCursor | undefined;
+		let pages = 0;
+		pagesLoop: while (harvested.length < this.maxPerRun && pages < MAX_HARVEST_PAGES) {
+			const page = await this.loadEpisodePage(tenantId, options?.userId, pageSize, cursor);
+			signal?.throwIfAborted();
+			pages += 1;
+			if (page.episodes.length === 0) break;
+			cursor = page.nextCursor;
 
-		for (const episode of episodes) {
-			if (harvested.length >= this.maxPerRun) break;
-			if (!qualifiesForHarvest(episode, this.minFrictionScore)) continue;
+			for (const episode of page.episodes) {
+				if (harvested.length >= this.maxPerRun) break pagesLoop;
+				signal?.throwIfAborted();
+				if (!qualifiesForHarvest(episode, this.minFrictionScore)) continue;
 
-			if (existingEpisodeIds.has(episode.id)) {
-				skipped.push({ episodeId: episode.id, reason: "already_harvested" });
-				continue;
-			}
-			if (tenantStagedCount >= this.maxPerTenant) {
-				skipped.push({ episodeId: episode.id, reason: "tenant_cap_reached" });
-				continue;
-			}
+				if (existingEpisodeIds.has(episode.id)) {
+					skipped.push({ episodeId: episode.id, reason: "already_harvested" });
+					continue;
+				}
+				if (tenantStagedCount >= this.maxPerTenant) {
+					skipped.push({ episodeId: episode.id, reason: "tenant_cap_reached" });
+					continue;
+				}
 
-			// Reconstruct transcript slice from Pi Durable when possible, else synthesize from episode.
-			// The full conversation may contain later runs after this episode, and
-			// buildEvalCaseFromTranscript picks the LAST user turn — so slice to this episode's
-			// own run: the latest user turn matching the episode prompt, up to (not including)
-			// the next user turn. No match means fall back to the synthesized episode slice.
-			let entries: readonly TranscriptEntryView[] = [];
-			if (this.getTranscript) {
-				try {
-					const full = await this.getTranscript(episode.conversationId);
-					const episodePrompt = scrubText(episode.userMessage);
-					let matchIdx = -1;
-					for (let i = full.length - 1; i >= 0; i--) {
-						const e = full[i]!;
-						if (e.role === "user" && e.text !== undefined && scrubText(e.text) === episodePrompt) {
-							matchIdx = i;
-							break;
-						}
+				// Reconstruct transcript slice from Pi Durable when possible, else synthesize from episode.
+				// The full conversation may contain later runs after this episode, and
+				// buildEvalCaseFromTranscript picks the LAST user turn — so slice to this episode's
+				// own run. Identity resolution order:
+				//   1. runId data: entries carrying `data.runId === episode.runId` delimit the run
+				//      (user turn at/before the first such entry .. next user turn after the last).
+				//   2. prompt text: exactly one matching user turn keeps the legacy slice
+				//      (conversation start .. next user turn); multiple identical prompts are
+				//      ambiguous, so fall back to the synthesized episode slice.
+				//   3. no match / no transcript: synthesized episode slice.
+				let entries: readonly TranscriptEntryView[] = [];
+				if (this.getTranscript) {
+					let full: readonly TranscriptEntryView[] | undefined;
+					try {
+						full = await this.getTranscript(episode.conversationId);
+					} catch {
+						full = undefined;
 					}
-					if (matchIdx >= 0) {
-						let end = full.length;
-						for (let i = matchIdx + 1; i < full.length; i++) {
-							if (full[i]!.role === "user") {
-								end = i;
-								break;
+					signal?.throwIfAborted();
+					if (full) {
+						const runIdOf = (e: TranscriptEntryView): string | undefined => {
+							const data = e.data;
+							if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined;
+							const runId = (data as Record<string, unknown>).runId;
+							return typeof runId === "string" && runId.length > 0 ? runId : undefined;
+						};
+						let slice: readonly TranscriptEntryView[] | undefined;
+						if (episode.runId) {
+							let firstRunIdx = -1;
+							let lastRunIdx = -1;
+							for (let i = 0; i < full.length; i++) {
+								if (runIdOf(full[i]!) === episode.runId) {
+									if (firstRunIdx < 0) firstRunIdx = i;
+									lastRunIdx = i;
+								}
+							}
+							if (firstRunIdx >= 0) {
+								let start = -1;
+								for (let i = firstRunIdx; i >= 0; i--) {
+									if (full[i]!.role === "user") {
+										start = i;
+										break;
+									}
+								}
+								if (start >= 0) {
+									let end = full.length;
+									for (let i = lastRunIdx + 1; i < full.length; i++) {
+										if (full[i]!.role === "user") {
+											end = i;
+											break;
+										}
+									}
+									slice = full.slice(start, end);
+								}
 							}
 						}
-						entries = full.slice(0, end);
+						if (!slice) {
+							const episodePrompt = scrubText(episode.userMessage);
+							const matches: number[] = [];
+							for (let i = 0; i < full.length; i++) {
+								const e = full[i]!;
+								if (e.role === "user" && e.text !== undefined && scrubText(e.text) === episodePrompt) {
+									matches.push(i);
+								}
+							}
+							if (matches.length === 1) {
+								const matchIdx = matches[0]!;
+								let end = full.length;
+								for (let i = matchIdx + 1; i < full.length; i++) {
+									if (full[i]!.role === "user") {
+										end = i;
+										break;
+									}
+								}
+								slice = full.slice(0, end);
+							}
+							// matches.length > 1: ambiguous prompt identity — synthesize below.
+						}
+						if (slice && slice.length > 0) entries = slice;
 					}
-				} catch {
-					entries = [];
 				}
+				signal?.throwIfAborted();
+				if (entries.length === 0) {
+					entries = synthesizeTranscriptFromEpisode(episode);
+				}
+
+				// Scrub every entry with BOTH redactSecrets() and redactForEval()
+				const scrubbedEntries: TranscriptEntryView[] = entries.map((e) =>
+					e.text !== undefined ? { ...e, text: scrubText(e.text) } : e,
+				);
+
+				// Security gate: reject prompt-injection attempts inside harvested user messages before staging
+				const userTexts = scrubbedEntries
+					.filter((e) => e.role === "user" && e.text)
+					.map((e) => e.text!);
+				const injectionHit = userTexts.find((t) => sanitizeMemoryText(t, { maxChars: 2000 }).flagged);
+				if (injectionHit || sanitizeMemoryText(episode.userMessage, { maxChars: 2000 }).flagged) {
+					skipped.push({ episodeId: episode.id, reason: "prompt_injection_flagged" });
+					continue;
+				}
+
+				let built: EvalCase;
+				const hashSource = scrubText(episode.userMessage);
+				const promptHash = normalizePromptHash(hashSource);
+				if (existingHashes.has(promptHash)) {
+					skipped.push({ episodeId: episode.id, reason: "duplicate_prompt" });
+					continue;
+				}
+
+				const frictionKinds = Array.from(new Set(episode.frictionSignals.map((s) => s.kind)));
+				// Include a tenant hash in the ID: dedup is per-tenant, so equal prompts from
+				// different tenants must stage to different files instead of overwriting each other.
+				const tenantHash = crypto.createHash("sha256").update(episode.tenantId).digest("hex").slice(0, 8);
+				const caseId = `harvest_${tenantHash}_${promptHash.slice(0, 12)}`;
+				try {
+					built = buildEvalCaseFromTranscript(scrubbedEntries, {
+						id: caseId,
+						name: `Harvested friction (${frictionKinds.join(", ") || `score=${episode.frictionScore}`})`,
+						split: "evolve",
+						tenant: {
+							tenantId: episode.tenantId,
+							userId: episode.userId,
+							permissions: [...BASELINE_PERMISSIONS],
+						},
+					});
+				} catch {
+					skipped.push({ episodeId: episode.id, reason: "unbuildable_transcript" });
+					continue;
+				}
+
+				// Double-check final built evalPrompt hash & injection safety
+				const finalHash = normalizePromptHash(built.evalPrompt);
+				if (existingHashes.has(finalHash)) {
+					skipped.push({ episodeId: episode.id, reason: "duplicate_prompt" });
+					continue;
+				}
+				if (sanitizeMemoryText(built.evalPrompt, { maxChars: 2000 }).flagged) {
+					skipped.push({ episodeId: episode.id, reason: "prompt_injection_flagged" });
+					continue;
+				}
+
+				const evalCase: EvalCase = {
+					...built,
+					split: "evolve", // Strictly evolve-only; held_out promotion requires explicit operator action
+					rubric: `Resolve the user's request cleanly without triggering: ${frictionKinds.join(", ") || "tool errors or user corrections"}.`,
+				};
+				const meta: StagedEvalMetadata = {
+					harvestedAt: this.now(),
+					episodeId: episode.id,
+					conversationId: episode.conversationId,
+					runId: episode.runId,
+					tenantId: episode.tenantId,
+					promptHash: finalHash,
+					frictionScore: episode.frictionScore,
+					frictionKinds,
+					source: "friction-harvester",
+				};
+
+				const filePath = resolveSafeStagedPath(this.evalsDir, evalCase.id);
+				signal?.throwIfAborted();
+				// Synchronous re-check immediately before writing closes the same-process race
+				// where a concurrent harvest staged cases after our initial snapshot.
+				// NOTE: cross-process races remain possible (two processes can both pass) —
+				// the per-tenant cap is therefore best-effort across processes; atomic rename
+				// still prevents torn files and the filename-exists check prevents overwrites.
+				const freshStaged = listStagedEvals(this.evalsDir, tenantId);
+				tenantStagedCount = freshStaged.length;
+				if (tenantStagedCount >= this.maxPerTenant || fs.existsSync(filePath)) {
+					skipped.push({ episodeId: episode.id, reason: "concurrent_cap_or_duplicate" });
+					continue;
+				}
+				writeJsonAtomic(filePath, { evalCase, meta });
+
+				existingHashes.add(promptHash);
+				existingHashes.add(finalHash);
+				existingEpisodeIds.add(episode.id);
+				tenantStagedCount += 1;
+
+				harvested.push({ id: evalCase.id, filePath, evalCase, meta });
 			}
-			if (entries.length === 0) {
-				entries = synthesizeTranscriptFromEpisode(episode);
-			}
-
-			// Scrub every entry with BOTH redactSecrets() and redactForEval()
-			const scrubbedEntries: TranscriptEntryView[] = entries.map((e) =>
-				e.text !== undefined ? { ...e, text: scrubText(e.text) } : e,
-			);
-
-			// Security gate: reject prompt-injection attempts inside harvested user messages before staging
-			const userTexts = scrubbedEntries
-				.filter((e) => e.role === "user" && e.text)
-				.map((e) => e.text!);
-			const injectionHit = userTexts.find((t) => sanitizeMemoryText(t, { maxChars: 2000 }).flagged);
-			if (injectionHit || sanitizeMemoryText(episode.userMessage, { maxChars: 2000 }).flagged) {
-				skipped.push({ episodeId: episode.id, reason: "prompt_injection_flagged" });
-				continue;
-			}
-
-			let built: EvalCase;
-			const hashSource = scrubText(episode.userMessage);
-			const promptHash = normalizePromptHash(hashSource);
-			if (existingHashes.has(promptHash)) {
-				skipped.push({ episodeId: episode.id, reason: "duplicate_prompt" });
-				continue;
-			}
-
-			const frictionKinds = Array.from(new Set(episode.frictionSignals.map((s) => s.kind)));
-			// Include a tenant hash in the ID: dedup is per-tenant, so equal prompts from
-			// different tenants must stage to different files instead of overwriting each other.
-			const tenantHash = crypto.createHash("sha256").update(episode.tenantId).digest("hex").slice(0, 8);
-			const caseId = `harvest_${tenantHash}_${promptHash.slice(0, 12)}`;
-			try {
-				built = buildEvalCaseFromTranscript(scrubbedEntries, {
-					id: caseId,
-					name: `Harvested friction (${frictionKinds.join(", ") || `score=${episode.frictionScore}`})`,
-					split: "evolve",
-					tenant: {
-						tenantId: episode.tenantId,
-						userId: episode.userId,
-						permissions: [...BASELINE_PERMISSIONS],
-					},
-				});
-			} catch {
-				skipped.push({ episodeId: episode.id, reason: "unbuildable_transcript" });
-				continue;
-			}
-
-			// Double-check final built evalPrompt hash & injection safety
-			const finalHash = normalizePromptHash(built.evalPrompt);
-			if (existingHashes.has(finalHash)) {
-				skipped.push({ episodeId: episode.id, reason: "duplicate_prompt" });
-				continue;
-			}
-			if (sanitizeMemoryText(built.evalPrompt, { maxChars: 2000 }).flagged) {
-				skipped.push({ episodeId: episode.id, reason: "prompt_injection_flagged" });
-				continue;
-			}
-
-			const evalCase: EvalCase = {
-				...built,
-				split: "evolve", // Strictly evolve-only; held_out promotion requires explicit operator action
-				rubric: `Resolve the user's request cleanly without triggering: ${frictionKinds.join(", ") || "tool errors or user corrections"}.`,
-			};
-			const meta: StagedEvalMetadata = {
-				harvestedAt: this.now(),
-				episodeId: episode.id,
-				conversationId: episode.conversationId,
-				runId: episode.runId,
-				tenantId: episode.tenantId,
-				promptHash: finalHash,
-				frictionScore: episode.frictionScore,
-				frictionKinds,
-				source: "friction-harvester",
-			};
-
-			const filePath = resolveSafeStagedPath(this.evalsDir, evalCase.id);
-			writeJsonAtomic(filePath, { evalCase, meta });
-
-			existingHashes.add(promptHash);
-			existingHashes.add(finalHash);
-			existingEpisodeIds.add(episode.id);
-			tenantStagedCount += 1;
-
-			harvested.push({ id: evalCase.id, filePath, evalCase, meta });
+			if (!cursor || tenantStagedCount >= this.maxPerTenant) break;
 		}
 
 		return { harvested, skipped };

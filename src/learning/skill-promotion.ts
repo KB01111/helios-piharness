@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { EvalSuiteResult } from "../evals/replay-runner.js";
 import type { EvalCase } from "../evals/types.js";
@@ -87,9 +88,80 @@ function activeDirFor(skillsDir: string, safeName: string): string {
 	return dir;
 }
 
+export interface SkillFrontmatterParse {
+	readonly metadata: Record<string, string>;
+	readonly body: string;
+	readonly description?: string;
+}
+
+/**
+ * Parses YAML frontmatter exactly like the skills loader (`parseFrontmatter` in
+ * skills-loader.ext.ts): lines between the first `---` pair, `key: value`, quotes stripped,
+ * last duplicate wins. Only the frontmatter block is consulted — body mentions of a key
+ * never count as metadata.
+ */
+export function parseSkillFrontmatter(markdown: string): SkillFrontmatterParse {
+	const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+	if (!match) return { metadata: {}, body: markdown };
+	const metadata: Record<string, string> = {};
+	for (const line of (match[1] ?? "").split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed || trimmed.startsWith("#")) continue;
+		const colon = trimmed.indexOf(":");
+		if (colon <= 0) continue;
+		const key = trimmed.slice(0, colon).trim();
+		metadata[key] = trimmed.slice(colon + 1).trim().replace(/^["']|["']$/g, "");
+	}
+	return { metadata, body: match[2] ?? "", ...(metadata.description !== undefined ? { description: metadata.description } : {}) };
+}
+
+/** Reads and parses the frontmatter of a SKILL.md file. */
+export function loadSkillFrontmatter(filePath: string): SkillFrontmatterParse {
+	return parseSkillFrontmatter(fs.readFileSync(filePath, "utf8"));
+}
+
+/**
+ * Lints a skill draft's body AND its frontmatter description (the description is shown in
+ * the frozen skills index, so it is an equally injectable surface). A present-but-poisoned
+ * description fails the lint; an absent description is left to the body lint.
+ */
+function lintSkillContent(raw: string): { readonly ok: boolean; readonly problems: readonly string[] } {
+	const { metadata, body } = parseSkillFrontmatter(raw);
+	const problems: string[] = [];
+	const bodyLint = lintAddendum(body, undefined, { target: "skill-draft" });
+	if (!bodyLint.ok) problems.push(...bodyLint.problems);
+	if (metadata.description !== undefined) {
+		const descriptionLint = lintAddendum(metadata.description, undefined, { target: "skill-draft" });
+		if (!descriptionLint.ok) problems.push(...descriptionLint.problems.map((p) => `description: ${p}`));
+	}
+	return { ok: problems.length === 0, problems };
+}
+
+/**
+ * Rewrites the frontmatter block: strips ALL existing lines for `stripKeys`, then inserts
+ * `insertLines` once at the top of the frontmatter. Guarantees a single canonical value
+ * per stripped key regardless of how many duplicates the draft carried. Body text that
+ * merely mentions a key is untouched.
+ */
+function withFrontmatterKeys(raw: string, stripKeys: readonly string[], insertLines: readonly string[]): string {
+	const normalized = raw.replace(/\r\n/g, "\n");
+	const match = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+	if (!match) {
+		return ["---", ...insertLines, "---", "", normalized].join("\n");
+	}
+	const strip = new RegExp(`^\\s*(${stripKeys.join("|")})\\s*:`);
+	const frontmatter = (match[1] ?? "")
+		.split("\n")
+		.filter((line) => !strip.test(line.trim()))
+		.join("\n");
+	const head = frontmatter.trim().length > 0 ? frontmatter : "";
+	return ["---", ...insertLines, ...(head ? [head] : []), "---", match[2] ?? ""].join("\n");
+}
+
 /**
  * Inserts provenance + `status: proposed` into the draft's YAML frontmatter
  * (keeping `---` as the very first line so the file stays loadable once approved).
+ * Any pre-existing `status:` lines are stripped first so exactly one canonical status remains.
  */
 function withProvenance(draftMarkdown: string, name: string, provenance: SkillProposalProvenance): string {
 	const lines = [
@@ -106,6 +178,9 @@ function withProvenance(draftMarkdown: string, name: string, provenance: SkillPr
 	}
 	const frontmatter = (match[1] ?? "")
 		.split("\n")
+		// Strip ALL existing status lines: the canonical `status: proposed` inserted below
+		// must be the only one (the loader reads duplicates last-wins).
+		.filter((line) => !/^\s*status\s*:/.test(line.trim()))
 		.map((line) => (/^name\s*:/.test(line.trim()) ? `name: ${name}` : line))
 		.join("\n");
 	return ["---", frontmatter, ...lines, "---", match[2] ?? ""].join("\n");
@@ -225,8 +300,15 @@ export function listProposedSkills(skillsDir: string): string[] {
  * Approves a proposed skill by moving it into the active catalog. This is an
  * explicit, operator-invoked step and is intentionally NOT exposed over HTTP.
  *
- * Throws if the name is invalid, no proposal exists, or an active skill with
- * that name already exists (never overwrites).
+ * Honesty note: this is a LINT-ONLY operator override. It checks the draft body
+ * and frontmatter description against the security lint, but it does NOT replay
+ * eval cases — a promoted skill here has never been exercised against the eval
+ * set. Replay gating is available via `gateProposedSkillWithEval` (which stages,
+ * evaluates, and only then passes); prefer it whenever eval cases exist. Calling
+ * this function directly bypasses that replay gate by design (operator override).
+ *
+ * Throws if the name is invalid, no proposal exists, an active skill with
+ * that name already exists (never overwrites), or lint (body or description) fails.
  */
 export function promoteProposedSkill(skillsDir: string, name: string): { readonly name: string; readonly filePath: string } {
 	const safe = sanitizeSkillName(name);
@@ -244,15 +326,15 @@ export function promoteProposedSkill(skillsDir: string, name: string): { readonl
 	}
 
 	const rawProposed = fs.readFileSync(sourceFile, "utf8");
-	const bodyOnly = rawProposed.replace(/^---[\s\S]*?---\r?\n?/, "");
-	const lint = lintAddendum(bodyOnly, undefined, { target: "skill-draft" });
+	const lint = lintSkillContent(rawProposed);
 	if (!lint.ok) {
 		throw new Error(`Proposed skill "${safe}" failed security lint: ${lint.problems.join("; ")}`);
 	}
-	const approved = rawProposed.replace(
-		/^status:\s*proposed\s*$/m,
-		`status: approved\napproved-at: ${new Date().toISOString()}`,
-	);
+	// Strip ALL status lines (however many duplicates the draft carried) and insert the single canonical one.
+	const approved = withFrontmatterKeys(rawProposed, ["status"], [
+		"status: approved",
+		`approved-at: ${new Date().toISOString()}`,
+	]);
 	const approvedTmp = `${sourceFile}.${process.pid}.${Date.now().toString(36)}.tmp`;
 	try {
 		fs.writeFileSync(approvedTmp, approved, "utf8");
@@ -326,8 +408,7 @@ export async function gateProposedSkillWithEval(
 		return { passed: false, matchedCases: 0, reasons: [`No proposed skill named "${safe}"`] };
 	}
 	const raw = fs.readFileSync(sourceFile, "utf8");
-	const bodyOnly = raw.replace(/^---[\s\S]*?---\r?\n?/, "");
-	const lint = lintAddendum(bodyOnly, undefined, { target: "skill-draft" });
+	const lint = lintSkillContent(raw);
 	if (!lint.ok) {
 		return { passed: false, matchedCases: 0, reasons: [`Lint failed: ${lint.problems.join("; ")}`] };
 	}
@@ -369,9 +450,46 @@ export async function gateProposedSkillWithEval(
 			reasons: [`Active skill "${safe}" already exists; cannot isolate evaluation of the proposed draft`],
 		};
 	}
+	// Build the staged copy COMPLETELY in a temp dir OUTSIDE the active catalog first, then
+	// publish it into the catalog with a single rename (copy+verify fallback on EXDEV). A
+	// crash while building therefore leaves nothing catalogued; the catalog only ever sees
+	// the finished, marked copy. (A staging dir inside skillsDir would itself be catalogued
+	// as soon as it contained a SKILL.md — hence os.tmpdir(), not skillsDir.)
+	let stagingTmpDir: string | undefined;
+	let publishFailed = false;
 	try {
-		fs.mkdirSync(activeDir);
+		stagingTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `helios-skill-gate-${safe}-`));
+		// Mark the staged copy so crash leftovers can be swept at startup and so the loader's
+		// `status: proposed` exclusion does not hide it during the gate. ALL existing
+		// status/eval-staged lines are stripped first so the canonical pair is unique.
+		const staged = withFrontmatterKeys(raw, ["status", "eval-staged"], ["status: evaluating", "eval-staged: true"]);
+		const stagedFile = path.join(stagingTmpDir, "SKILL.md");
+		fs.writeFileSync(stagedFile, staged, "utf8");
+		if (fs.readFileSync(stagedFile, "utf8") !== staged) {
+			throw new Error("staged skill write did not verify");
+		}
+		if (fs.existsSync(activeDir)) {
+			publishFailed = true;
+		} else {
+			try {
+				fs.renameSync(stagingTmpDir, activeDir);
+				stagingTmpDir = undefined; // published: the temp path no longer exists
+			} catch (publishError) {
+				if ((publishError as NodeJS.ErrnoException).code !== "EXDEV") throw publishError;
+				// Cross-filesystem rename: copy the verified file and verify the copy byte-for-byte.
+				fs.mkdirSync(activeDir);
+				fs.copyFileSync(stagedFile, path.join(activeDir, "SKILL.md"));
+				if (fs.readFileSync(path.join(activeDir, "SKILL.md"), "utf8") !== staged) {
+					fs.rmSync(activeDir, { recursive: true, force: true });
+					throw new Error("staged skill copy did not verify");
+				}
+			}
+		}
 	} catch {
+		publishFailed = true;
+	}
+	if (publishFailed) {
+		if (stagingTmpDir) fs.rmSync(stagingTmpDir, { recursive: true, force: true });
 		return {
 			passed: false,
 			matchedCases: selected.length,
@@ -381,16 +499,10 @@ export async function gateProposedSkillWithEval(
 
 	let suite: EvalSuiteResult;
 	try {
-		// Mark the staged copy so a crash leftovers can be swept at startup and so the
-		// loader's `status: proposed` exclusion does not hide it during the gate.
-		const staged =
-			/^status:\s*proposed\s*$/m.test(raw)
-				? raw.replace(/^status:\s*proposed\s*$/m, "status: evaluating\neval-staged: true")
-				: raw.replace(/^---\n/, "---\neval-staged: true\nstatus: evaluating\n");
-		fs.writeFileSync(path.join(activeDir, "SKILL.md"), staged, "utf8");
 		suite = await runner.runSuite(selected);
 	} finally {
 		fs.rmSync(activeDir, { recursive: true, force: true });
+		if (stagingTmpDir) fs.rmSync(stagingTmpDir, { recursive: true, force: true });
 	}
 
 	const reasons: string[] = [];
@@ -434,8 +546,10 @@ export function sweepEvalStagedSkills(skillsDir: string): string[] {
 		if (!entry.isDirectory() || entry.name === PROPOSED_SKILLS_DIRNAME) continue;
 		const filePath = path.join(skillsDir, entry.name, "SKILL.md");
 		if (!fs.existsSync(filePath)) continue;
-		const raw = fs.readFileSync(filePath, "utf8");
-		if (!raw.includes("eval-staged: true")) continue;
+		// FRONTMATTER ONLY: a body mention of the marker (docs, examples, warnings) must
+		// never trigger removal of a real skill. Both keys must be in the `---` block.
+		const { metadata } = parseSkillFrontmatter(fs.readFileSync(filePath, "utf8"));
+		if (metadata["eval-staged"] !== "true" || metadata.status !== "evaluating") continue;
 		fs.rmSync(path.join(skillsDir, entry.name), { recursive: true, force: true });
 		removed.push(entry.name);
 	}

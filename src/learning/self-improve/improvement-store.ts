@@ -29,6 +29,12 @@ export interface ImprovementRecord {
 	readonly skillName?: string;
 	readonly scope: CandidateScope | "merged";
 	readonly hypothesis: string;
+	/**
+	 * Failure pattern this candidate was proposed for, captured at propose time. Rollback
+	 * records its reversion against this pattern (not the hypothesis) so the LessonLedger
+	 * caution lands on the original winning row for the same pattern.
+	 */
+	readonly lessonFailurePattern?: string;
 	readonly addendum: string;
 	/** Ids of the active improvements this candidate was measured on top of. Approval is refused if that set changed. */
 	readonly baselineActiveIds: readonly string[];
@@ -161,8 +167,16 @@ export class ImprovementStore {
 			.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 	}
 
-	/** Stores a gate-accepted candidate as `pending_approval`. It changes nothing until approved or auto-promoted. */
-	propose(input: Omit<ImprovementRecord, "id" | "createdAt" | "status" | "baselineActiveIds">): ImprovementRecord {
+	/**
+	 * Stores a gate-accepted candidate as `pending_approval`. It changes nothing until approved or auto-promoted.
+	 * `baselineActiveIds` may be supplied by the self-improver (snapshotted once at run start, so a
+	 * concurrent approval mid-run cannot silently re-baseline the measurement); otherwise the current set is used.
+	 */
+	propose(
+		input: Omit<ImprovementRecord, "id" | "createdAt" | "status" | "baselineActiveIds"> & {
+			readonly baselineActiveIds?: readonly string[];
+		},
+	): ImprovementRecord {
 		const record: ImprovementRecord = {
 			...input,
 			target: input.target ?? "core-prompt",
@@ -170,7 +184,7 @@ export class ImprovementStore {
 			id: `imp_${crypto.randomUUID()}`,
 			createdAt: this.now(),
 			status: "pending_approval",
-			baselineActiveIds: this.activeIds(),
+			baselineActiveIds: input.baselineActiveIds ? [...input.baselineActiveIds] : this.activeIds(),
 		};
 		this.writeAtomic(this.recordPath(record.id), record);
 		return record;

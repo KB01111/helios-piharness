@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { loadConfig, parseModelSpec, type AppConfig } from "./config.js";
 import type {
 	AppCapabilities,
@@ -116,6 +119,7 @@ import {
 } from "./learning/self-improve/candidate.js";
 import {
 	buildTrajectoryContrasts,
+	candidateDestinationKey,
 	ContrastiveComposer,
 	deterministicDeduplicatedMerge,
 	type ComposedCandidate,
@@ -133,6 +137,7 @@ import { LessonLedger, type ImprovementLesson, type RecordLessonInput } from "./
 import { FastModelProposer, StaticProposer } from "./learning/self-improve/llm-proposer.js";
 import { ImprovementService, type RunImprovementOptions } from "./learning/self-improve/service.js";
 import {
+	mergeSampleResults,
 	SelfImprover,
 	type CandidateProposer,
 	type ImprovementRunMode,
@@ -369,6 +374,8 @@ import {
 import {
 	gateProposedSkillWithEval,
 	listProposedSkills,
+	loadSkillFrontmatter,
+	parseSkillFrontmatter,
 	promoteProposedSkill,
 	PROPOSED_SKILLS_DIRNAME,
 	proposeSkillDrafts,
@@ -376,6 +383,7 @@ import {
 	sanitizeSkillName,
 	sweepEvalStagedSkills,
 	type SkillEvalGateResult,
+	type SkillFrontmatterParse,
 } from "./learning/skill-promotion.js";
 import { createArtifactToolPack } from "./tools/artifact.tools.js";
 import {
@@ -468,7 +476,15 @@ export interface BootstrapHarnessOptions {
 	readonly probeSurfaceOverrides?: {
 		readonly toolGuidance?: ReadonlyMap<string, string>;
 		readonly verifierRubrics?: readonly string[];
+		/** Skill-draft probe: stage this draft in an isolated temp skills dir for the probe harness. */
+		readonly skillDraft?: { readonly skillName: string; readonly addendum: string };
 	};
+	/**
+	 * Shared spend ledger override (defaults to `new BudgetStore(appDb.db)`). Self-improvement
+	 * probe harnesses receive the PARENT store here so probe main-model spend lands in the
+	 * parent ledger the improvement scheduler's daily cap reads.
+	 */
+	readonly budgetStore?: BudgetStore;
 	/**
 	 * Default behaviour of the offline TestModel when no scripted turn is queued. Lets deterministic tests make the
 	 * "model" react to its system prompt (also inherited by self-improvement probe harnesses).
@@ -590,6 +606,53 @@ export interface BootstrappedHarness {
 	close(): Promise<void>;
 }
 
+/** Renders a skill-draft probe addendum as a staged SKILL.md (evaluating + eval-staged marker, single status). */
+function renderProbeSkillDraft(addendum: string, skillName: string): string {
+	const normalized = addendum.replace(/\r\n/g, "\n");
+	const match = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+	if (!match) {
+		return [
+			"---",
+			`name: ${skillName}`,
+			"description: Probed skill draft.",
+			"status: evaluating",
+			"eval-staged: true",
+			"---",
+			"",
+			normalized,
+		].join("\n");
+	}
+	const frontmatter = (match[1] ?? "")
+		.split("\n")
+		.filter((line) => !/^\s*(status|eval-staged)\s*:/.test(line.trim()))
+		.map((line) => (/^name\s*:/.test(line.trim()) ? `name: ${skillName}` : line))
+		.join("\n");
+	return ["---", "status: evaluating", "eval-staged: true", frontmatter, "---", match[2] ?? ""].join("\n");
+}
+
+/** Removes a probe temp skills dir, unlinking symlinked catalog entries first so targets are never traversed. */
+function removeProbeSkillsDir(dir: string): void {
+	try {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			const entryPath = path.join(dir, entry.name);
+			try {
+				if (fs.lstatSync(entryPath).isSymbolicLink()) {
+					try {
+						fs.unlinkSync(entryPath);
+					} catch {
+						fs.rmdirSync(entryPath);
+					}
+				}
+			} catch {
+				// already gone
+			}
+		}
+	} catch {
+		// temp dir already gone
+	}
+	fs.rmSync(dir, { recursive: true, force: true });
+}
+
 /**
  * Composes and opens the complete durable agent runtime behind the Pi-free
  * `HarnessPort` facade. Safe for both standalone HTTP execution and direct
@@ -607,9 +670,12 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 
 	// Spend ledger shared by the main-conversation budget extension and the background fast-model budget.
 	const budgetLimits = budgetLimitsFromConfig(config);
-	const budgetStore = new BudgetStore(appDb.db, { now });
+	const budgetStore = options.budgetStore ?? new BudgetStore(appDb.db, { now });
+	// Recorder is also created when only the improvement daily cap is set: createFastModelBudget
+	// with 0 fast-model limits never blocks (its guard checks limits > 0) but its onUsage still
+	// records spend into the shared ledger the improvement scheduler cap reads.
 	const fastModelBudget =
-		config.maxFastModelDailyTokens > 0 || config.maxFastModelDailyCostUsd > 0
+		config.maxFastModelDailyTokens > 0 || config.maxFastModelDailyCostUsd > 0 || config.improvementDailyMaxCostUsd > 0
 			? createFastModelBudget({
 					store: budgetStore,
 					maxDailyTokens: config.maxFastModelDailyTokens,
@@ -669,7 +735,12 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 
 	// Quarantine any eval-gate staging copy left by a crashed gate run before the catalog is
 	// read for frozen indexes, so an unapproved draft can never go live via a stale stage.
-	sweepEvalStagedSkills(capabilities.skillsDir);
+	// Skill-draft probes stage their draft in an isolated temp catalog marked evaluating/
+	// eval-staged; sweeping that temp dir at probe bootstrap would delete the draft being
+	// probed, so the sweep is skipped only for those internal probe bootstraps.
+	if (!options.probeSurfaceOverrides?.skillDraft) {
+		sweepEvalStagedSkills(capabilities.skillsDir);
+	}
 
 	const simLog = new SimLog(appDb, { now });
 	const lessonLedger = new LessonLedger(appDb, { now });
@@ -788,7 +859,11 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 	const basePrompt = options.staticSystemPrompt ?? DEFAULT_STATIC_SYSTEM_PROMPT;
 	const improvementStore = new ImprovementStore(config.improvementsDir, now);
 	const effectivePrompt =
-		options.applyActiveImprovements === false ? basePrompt : composePrompt(basePrompt, improvementStore.activeAddenda());
+		// Startup applies process-global surfaces: tenant-scoped actives are NOT loaded here
+		// (they would leak across tenants); only tenantId === "*" records go global.
+		options.applyActiveImprovements === false
+			? basePrompt
+			: composePrompt(basePrompt, improvementStore.activeAddenda({ tenantId: "*" }));
 	registryManager.installCoreExtension(createCorePromptExtension({ staticSystemPrompt: effectivePrompt }));
 	registryManager.installCoreExtension(
 		createGuardShapingExtension({
@@ -881,7 +956,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 	// The verifier gates every answer, so it is installed last: its onYield task runs after all other hooks.
 	const initialVerifierRubrics =
 		options.probeSurfaceOverrides?.verifierRubrics ??
-		(options.applyActiveImprovements === false ? [] : improvementStore.activeVerifierRubrics());
+		(options.applyActiveImprovements === false ? [] : improvementStore.activeVerifierRubrics("*"));
 	if (config.verifierEnabled) {
 		registryManager.installCoreExtension(
 			createVerifierExtension({
@@ -989,7 +1064,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 	// Apply active per-tool guidance overrides (preserving deterministic extension order)
 	const initialToolGuidance =
 		options.probeSurfaceOverrides?.toolGuidance ??
-		(options.applyActiveImprovements === false ? new Map<string, string>() : improvementStore.activeToolGuidance());
+		(options.applyActiveImprovements === false ? new Map<string, string>() : improvementStore.activeToolGuidance("*"));
 	if (initialToolGuidance.size > 0) {
 		registryManager.applyToolGuidanceOverrides(initialToolGuidance);
 	}
@@ -1110,49 +1185,106 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		const composer = improvementOptions.composer ?? new ContrastiveComposer(capabilities.fastModel);
 		// Probes are fully isolated harnesses (in-memory databases, no scheduler, no nested loop) over the same models.
 		const probeFactory = async (systemPrompt: string, surface?: ProbeSurfaceOverride) => {
-			const toolGuidance = new Map(improvementStore.activeToolGuidance());
-			const verifierRubrics = [...improvementStore.activeVerifierRubrics()];
-			if (surface?.target === "tool-guidance" && surface.toolName) {
+			// Filter tenant-scoped actives to the RUN tenant (plus global "*"): a probe for
+			// tenant A must never be measured on tenant B's guidance/rubrics.
+			const runTenantId = surface?.tenantId;
+			const toolGuidance = new Map(improvementStore.activeToolGuidance(runTenantId));
+			const verifierRubrics = [...improvementStore.activeVerifierRubrics(runTenantId)];
+			if (surface?.addendum && surface.target === "tool-guidance" && surface.toolName) {
 				const prev = toolGuidance.get(surface.toolName);
 				toolGuidance.set(surface.toolName, prev ? `${prev}\n${surface.addendum}` : surface.addendum);
-			} else if (surface?.target === "verifier-rubric") {
+			} else if (surface?.addendum && surface.target === "verifier-rubric") {
 				verifierRubrics.push(surface.addendum);
 			}
-			const probe = await bootstrapHarness({
-				...options,
-				improvements: false,
-				improvementScheduler: false,
-				applyActiveImprovements: false,
-				staticSystemPrompt: systemPrompt,
-				probeSurfaceOverrides: {
-					...(toolGuidance.size > 0 ? { toolGuidance } : {}),
-					...(verifierRubrics.length > 0 ? { verifierRubrics } : {}),
-				},
-				sleepCycleScheduler: false,
-				retention: false,
-				autoResume: false,
-				wakeScheduler: undefined,
-				capabilities: {
-					skillsDir: capabilities.skillsDir,
-					maxToolOutputBytes: capabilities.maxToolOutputBytes,
-					...(capabilities.fileSearch ? { fileSearch: capabilities.fileSearch } : {}),
-				},
-				config: {
-					...config,
-					piDbPath: ":memory:",
-					appDbPath: ":memory:",
-					sleepCycleSchedulerEnabled: false,
-					improvementSchedulerEnabled: false,
-					improvementsDir: config.improvementsDir,
-				},
-			});
+
+			// Skill-draft probes need the draft loadable by name without touching the real
+			// catalog: build an isolated temp skills dir mirroring the active catalog
+			// (symlinks preferred, copy fallback; `_proposed` excluded), stage the draft
+			// there as evaluating/eval-staged, and delete the temp dir on probe close.
+			let tempSkillsDir: string | undefined;
+			let skillDraftOverride: { readonly skillName: string; readonly addendum: string } | undefined;
+			if (surface?.target === "skill-draft" && surface.skillName && surface.addendum) {
+				const safeSkillName = sanitizeSkillName(surface.skillName);
+				if (safeSkillName && capabilities.skillsDir && fs.existsSync(capabilities.skillsDir)) {
+					tempSkillsDir = fs.mkdtempSync(path.join(os.tmpdir(), "helios-probe-skills-"));
+					for (const entry of fs.readdirSync(capabilities.skillsDir, { withFileTypes: true })) {
+						if (entry.name === PROPOSED_SKILLS_DIRNAME) continue;
+						const src = path.resolve(path.join(capabilities.skillsDir, entry.name));
+						const dest = path.join(tempSkillsDir, entry.name);
+						try {
+							fs.symlinkSync(src, dest, entry.isDirectory() ? "junction" : "file");
+						} catch {
+							fs.cpSync(src, dest, { recursive: true });
+						}
+					}
+					const draftDir = path.join(tempSkillsDir, safeSkillName);
+					// If the catalog already has a skill of this name, the loop above symlinked
+					// (or copied) it into the temp dir; writing through that symlink would
+					// overwrite the REAL catalog SKILL.md. Replace the entry with a fresh dir.
+					try {
+						if (fs.lstatSync(draftDir).isSymbolicLink()) fs.unlinkSync(draftDir);
+					} catch {
+						// no pre-existing entry
+					}
+					fs.mkdirSync(draftDir, { recursive: true });
+					fs.writeFileSync(
+						path.join(draftDir, "SKILL.md"),
+						renderProbeSkillDraft(surface.addendum, safeSkillName),
+						"utf8",
+					);
+					skillDraftOverride = { skillName: safeSkillName, addendum: surface.addendum };
+				}
+			}
+
+			let probe: Awaited<ReturnType<typeof bootstrapHarness>>;
+			try {
+				probe = await bootstrapHarness({
+					...options,
+					budgetStore,
+					improvements: false,
+					improvementScheduler: false,
+					applyActiveImprovements: false,
+					staticSystemPrompt: systemPrompt,
+					probeSurfaceOverrides: {
+						...(toolGuidance.size > 0 ? { toolGuidance } : {}),
+						...(verifierRubrics.length > 0 ? { verifierRubrics } : {}),
+						...(skillDraftOverride ? { skillDraft: skillDraftOverride } : {}),
+					},
+					sleepCycleScheduler: false,
+					retention: false,
+					autoResume: false,
+					wakeScheduler: undefined,
+					capabilities: {
+						skillsDir: tempSkillsDir ?? capabilities.skillsDir,
+						maxToolOutputBytes: capabilities.maxToolOutputBytes,
+						...(capabilities.fileSearch ? { fileSearch: capabilities.fileSearch } : {}),
+					},
+					config: {
+						...config,
+						piDbPath: ":memory:",
+						appDbPath: ":memory:",
+						sleepCycleSchedulerEnabled: false,
+						improvementSchedulerEnabled: false,
+						improvementsDir: config.improvementsDir,
+					},
+				});
+			} catch (error) {
+				if (tempSkillsDir) removeProbeSkillsDir(tempSkillsDir);
+				throw error;
+			}
 			return {
 				runner: new ReplayEvalRunner({
 					harness: probe.harness,
 					testModel: probe.testModel,
 					...(config.useMockModels ? {} : { judge: capabilities.fastModel }),
 				}),
-				close: () => probe.close(),
+				close: async () => {
+					try {
+						await probe.close();
+					} finally {
+						if (tempSkillsDir) removeProbeSkillsDir(tempSkillsDir);
+					}
+				},
 			};
 		};
 		improvements = new ImprovementService({
@@ -1459,6 +1591,9 @@ export {
 	gateProposedSkillWithEval,
 	sweepEvalStagedSkills,
 	sanitizeSkillName,
+	parseSkillFrontmatter,
+	loadSkillFrontmatter,
+	type SkillFrontmatterParse,
 	PROPOSED_SKILLS_DIRNAME,
 	type SkillEvalGateResult,
 	ImprovementScheduler,
@@ -1626,6 +1761,8 @@ export {
 	SelfImprover,
 	ContrastiveComposer,
 	buildTrajectoryContrasts,
+	candidateDestinationKey,
+	mergeSampleResults,
 	deterministicDeduplicatedMerge,
 	LessonLedger,
 	FastModelProposer,

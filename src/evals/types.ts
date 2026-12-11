@@ -18,6 +18,12 @@ export interface EvalCase {
 	readonly name: string;
 	readonly split: EvalSplit;
 	readonly tenant: TenantContext;
+	/**
+	 * Cross-tenant visibility. `undefined` means private (only the owning tenant may replay
+	 * the case); `"shared"` marks a committed fixture any tenant may replay. Harvested cases
+	 * are private by default and stay private on promotion.
+	 */
+	readonly visibility?: "private" | "shared";
 	/** Optional seed turns executed on a base conversation before forking. */
 	readonly seedTurns?: readonly EvalSeedTurn[];
 	/** Prompt evaluated on the forked branch. */

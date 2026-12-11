@@ -1,7 +1,7 @@
 import path from "node:path";
 import { ForbiddenError } from "../../contracts/errors.js";
 import { ADMIN_PERMISSIONS, hasPermission, type TenantContext } from "../../contracts/tenant-context.js";
-import { loadEvalSet } from "../../evals/eval-set.js";
+import { isEvalCaseVisibleToTenant, loadEvalSet } from "../../evals/eval-set.js";
 import type { EvalCase } from "../../evals/types.js";
 import type { SimLog } from "../sim-log.js";
 import { composePrompt, type ImprovementTarget } from "./candidate.js";
@@ -59,21 +59,42 @@ export class ImprovementService {
 	}
 
 	effectivePrompt(): string {
-		return composePrompt(this.options.basePrompt, this.options.store.activeAddenda({ target: "core-prompt" }));
+		// Process-global prompt: only tenantId === "*" (global) records may be pushed into it.
+		return composePrompt(
+			this.options.basePrompt,
+			this.options.store.activeAddenda({ target: "core-prompt", tenantId: "*" }),
+		);
 	}
 
-	/** Re-applies all persisted active improvements across all editable surfaces. */
+	/**
+	 * Re-applies persisted active improvements to the live, process-global harness.
+	 * Containment: ONLY records with tenantId === "*" are applied globally. Tenant-scoped
+	 * active records are stored and approved, but deliberately NOT pushed into the shared
+	 * registry callbacks here (they are applied per-run, e.g. by probe harnesses filtered
+	 * to the run tenant); applying them globally would leak one tenant's guidance to all.
+	 */
 	apply(): void {
 		this.options.applyPrompt(this.effectivePrompt());
-		this.options.applyToolGuidance?.(this.options.store.activeToolGuidance());
-		this.options.applyVerifierRubric?.(this.options.store.activeVerifierRubrics());
-		this.options.applySkillDrafts?.(this.options.store.activeRecords({ target: "skill-draft" }));
+		this.options.applyToolGuidance?.(this.options.store.activeToolGuidance("*"));
+		this.options.applyVerifierRubric?.(this.options.store.activeVerifierRubrics("*"));
+		this.options.applySkillDrafts?.(this.options.store.activeRecords({ target: "skill-draft", tenantId: "*" }));
+	}
+
+	/** Mutating transitions are refused while a run is probing: approving/rolling back mid-run would invalidate its measurement baseline. */
+	private assertNotRunning(action: string): void {
+		if (this.options.improver.isRunning()) {
+			throw new ImprovementError(`Cannot ${action} while a self-improvement run is in progress`, "bad_state");
+		}
 	}
 
 	async run(tenant: TenantContext, runOptions?: RunImprovementOptions): Promise<ImprovementRunReport> {
 		this.require(tenant);
+		// Tenant containment: a run for tenant X may only measure against its own cases
+		// plus explicitly `shared` fixtures — never another tenant's private cases.
+		// (Caller-supplied extraCases are trusted in-process inputs for this specific run.)
 		const { cases } = loadEvalSet(path.join(this.options.evalsDir, "cases"));
-		const allCases = runOptions?.extraCases?.length ? [...cases, ...runOptions.extraCases] : cases;
+		const visibleCases = cases.filter((c) => isEvalCaseVisibleToTenant(c, tenant.tenantId));
+		const allCases = runOptions?.extraCases?.length ? [...visibleCases, ...runOptions.extraCases] : visibleCases;
 		return this.options.improver.run({
 			requestedBy: `${tenant.tenantId}/${tenant.userId}`,
 			tenantId: tenant.tenantId,
@@ -138,6 +159,7 @@ export class ImprovementService {
 
 	approve(tenant: TenantContext, id: string, note?: string): ImprovementRecord {
 		this.require(tenant);
+		this.assertNotRunning("approve an improvement");
 		const record = this.options.store.approve(id, `${tenant.tenantId}/${tenant.userId}`, note);
 		this.apply();
 		return record;
@@ -148,6 +170,7 @@ export class ImprovementService {
 	 * Only permits `skill-draft` or `tool-guidance` records with canary monitoring attached.
 	 */
 	autoActivateCanary(id: string, actor: string, canary: CanaryMonitorState, note?: string): ImprovementRecord {
+		this.assertNotRunning("auto-activate a canary improvement");
 		const existing = this.options.store.get(id);
 		if (!existing) throw new ImprovementError(`Improvement "${id}" not found`, "not_found");
 		const target = existing.target ?? "core-prompt";
@@ -178,6 +201,8 @@ export class ImprovementService {
 	}
 
 	private rollbackInternal(tenantId: string, actor: string, id: string, note?: string): ImprovementRecord {
+		// Covers both rollback() and rollbackCanary().
+		this.assertNotRunning("roll back an improvement");
 		const record = this.options.store.rollback(id, actor, note);
 		this.apply();
 		const target = record.target ?? SELF_IMPROVE_TARGET;
@@ -196,7 +221,9 @@ export class ImprovementService {
 		this.options.lessonLedger?.recordOutcome({
 			tenantId,
 			target,
-			failurePattern: record.hypothesis,
+			// Persisted at propose time so the reversion lands on the original winning row
+			// for the same failure pattern (the hypothesis text would create a new row).
+			failurePattern: record.lessonFailurePattern ?? record.hypothesis,
 			lesson: `Reverted: ${record.hypothesis} (${note ?? "regression detected"})`,
 			outcome: "reverted",
 			simId: simEntry.id,

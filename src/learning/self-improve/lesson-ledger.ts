@@ -8,7 +8,10 @@ export interface ImprovementLesson {
 	readonly tenantId: string;
 	readonly target: ImprovementTarget;
 	readonly failurePattern: string;
+	/** Winning guidance for this pattern (updated only by wins; may be "" if it has never won). */
 	readonly lesson: string;
+	/** Cautionary guidance from reverted/failed attempts (updated only by reversions; never overwrites `lesson`). */
+	readonly cautionaryLesson: string;
 	readonly evidenceSimIds: readonly string[];
 	readonly winCount: number;
 	readonly reversionCount: number;
@@ -32,6 +35,8 @@ type LessonRow = {
 	target: string;
 	failure_pattern: string;
 	lesson: string;
+	/** Absent on rows read before migration v8 added the column. */
+	cautionary_lesson?: string;
 	evidence_sim_ids_json: string;
 	win_count: number;
 	reversion_count: number;
@@ -46,6 +51,7 @@ function rowToLesson(row: LessonRow): ImprovementLesson {
 		target: row.target as ImprovementTarget,
 		failurePattern: row.failure_pattern,
 		lesson: row.lesson,
+		cautionaryLesson: row.cautionary_lesson ?? "",
 		evidenceSimIds: JSON.parse(row.evidence_sim_ids_json) as string[],
 		winCount: Number(row.win_count),
 		reversionCount: Number(row.reversion_count),
@@ -95,15 +101,18 @@ export class LessonLedger {
 				if (input.simId) simIds.add(input.simId);
 				const nextWin = Number(existing.win_count) + winInc;
 				const nextRev = Number(existing.reversion_count) + revInc;
-				const nextLesson = input.outcome === "win" || nextWin === 0 ? cleanLesson : existing.lesson;
+				// Wins update the winning text only; reversions/failures update the cautionary
+				// text only, so a reverted experiment never overwrites what previously won.
+				const nextLesson = input.outcome === "win" ? cleanLesson : existing.lesson;
+				const nextCautionary = input.outcome === "win" ? (existing.cautionary_lesson ?? "") : cleanLesson;
 
 				this.appDb.db
 					.prepare(
 						`UPDATE improvement_lessons
-						 SET lesson = ?, evidence_sim_ids_json = ?, win_count = ?, reversion_count = ?, updated_at = ?
+						 SET lesson = ?, cautionary_lesson = ?, evidence_sim_ids_json = ?, win_count = ?, reversion_count = ?, updated_at = ?
 						 WHERE id = ?`,
 					)
-					.run(nextLesson, JSON.stringify(Array.from(simIds)), nextWin, nextRev, ts, existing.id);
+					.run(nextLesson, nextCautionary, JSON.stringify(Array.from(simIds)), nextWin, nextRev, ts, existing.id);
 
 				const updated = this.appDb.db
 					.prepare("SELECT * FROM improvement_lessons WHERE id = ?")
@@ -113,19 +122,22 @@ export class LessonLedger {
 
 			const id = `les_${crypto.randomUUID()}`;
 			const evidenceSimIds = input.simId ? [input.simId] : [];
+			const initialLesson = input.outcome === "win" ? cleanLesson : "";
+			const initialCautionary = input.outcome === "win" ? "" : cleanLesson;
 			this.appDb.db
 				.prepare(
 					`INSERT INTO improvement_lessons (
-						id, tenant_id, target, failure_pattern, lesson,
+						id, tenant_id, target, failure_pattern, lesson, cautionary_lesson,
 						evidence_sim_ids_json, win_count, reversion_count, created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					id,
 					input.tenantId,
 					input.target,
 					pattern,
-					cleanLesson,
+					initialLesson,
+					initialCautionary,
 					JSON.stringify(evidenceSimIds),
 					winInc,
 					revInc,
@@ -138,7 +150,8 @@ export class LessonLedger {
 				tenantId: input.tenantId,
 				target: input.target,
 				failurePattern: pattern,
-				lesson: cleanLesson,
+				lesson: initialLesson,
+				cautionaryLesson: initialCautionary,
 				evidenceSimIds,
 				winCount: winInc,
 				reversionCount: revInc,
@@ -152,6 +165,10 @@ export class LessonLedger {
 		readonly tenantId?: string;
 		readonly target?: ImprovementTarget;
 		readonly limit?: number;
+		/** `winning`: win_count > 0 and not outweighed by reversions. `cautionary`: reversion_count > 0. */
+		readonly kind?: "winning" | "cautionary";
+		readonly minWins?: number;
+		readonly minReversions?: number;
 	}): ImprovementLesson[] {
 		const clauses: string[] = [];
 		const params: (string | number)[] = [];
@@ -163,13 +180,30 @@ export class LessonLedger {
 			clauses.push("target = ?");
 			params.push(filter.target);
 		}
+		if (filter?.kind === "winning") {
+			clauses.push("win_count > 0", "win_count >= reversion_count");
+		} else if (filter?.kind === "cautionary") {
+			clauses.push("reversion_count > 0");
+		}
+		if (filter?.minWins !== undefined) {
+			clauses.push("win_count >= ?");
+			params.push(filter.minWins);
+		}
+		if (filter?.minReversions !== undefined) {
+			clauses.push("reversion_count >= ?");
+			params.push(filter.minReversions);
+		}
 		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+		const orderBy =
+			filter?.kind === "cautionary"
+				? "reversion_count DESC, updated_at DESC, id ASC"
+				: "win_count DESC, updated_at DESC, id ASC";
 		params.push(Math.max(1, Math.min(filter?.limit ?? 100, 500)));
 		const rows = this.appDb.db
 			.prepare(
 				`SELECT * FROM improvement_lessons
 				 ${where}
-				 ORDER BY win_count DESC, updated_at DESC, id ASC
+				 ORDER BY ${orderBy}
 				 LIMIT ?`,
 			)
 			.all(...params) as LessonRow[];
@@ -182,15 +216,11 @@ export class LessonLedger {
 		options?: { readonly limit?: number },
 	): { readonly winning: readonly ImprovementLesson[]; readonly cautionary: readonly ImprovementLesson[] } {
 		const limit = Math.max(1, Math.min(options?.limit ?? 6, 20));
-		const all = this.list({ tenantId, target, limit: limit * 4 });
-		const winning = all
-			.filter((l) => l.winCount > 0 && l.winCount >= l.reversionCount)
-			.sort((a, b) => b.winCount - a.winCount || b.updatedAt - a.updatedAt)
-			.slice(0, limit);
-		const cautionary = all
-			.filter((l) => l.reversionCount > 0)
-			.sort((a, b) => b.reversionCount - a.reversionCount || b.updatedAt - a.updatedAt)
-			.slice(0, limit);
-		return { winning, cautionary };
+		// Query each kind with its own limit and ordering: a small limit must never let
+		// winning rows starve cautionary rows (or vice versa) out of a shared result set.
+		return {
+			winning: this.list({ tenantId, target, kind: "winning", minWins: 1, limit }),
+			cautionary: this.list({ tenantId, target, kind: "cautionary", minReversions: 1, limit }),
+		};
 	}
 }

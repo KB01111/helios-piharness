@@ -68,6 +68,7 @@ import {
 	PendingApprovalsDoc,
 	VerifierDoc,
 	deserializeTenantFromDoc,
+	filterSkillCatalogByTags,
 	formatFrozenCoreMemory,
 	listApprovalsFromDoc,
 	refreshFrozenCoreMemory,
@@ -190,13 +191,10 @@ export class ConversationService implements HarnessPort {
 		const frozenCoreMemory = formatFrozenCoreMemory(coreMemories);
 
 		const disabledSkills = await this.capabilities.telemetry.listDisabledSkills(effectiveTenant.tenantId);
-		let skillsCatalog = loadSkillCatalog(this.capabilities.skillsDir, disabledSkills);
-		if (profile?.skillTags && profile.skillTags.length > 0) {
-			const wantedTags = new Set(profile.skillTags.map((t) => t.toLowerCase()));
-			skillsCatalog = skillsCatalog.filter((skill) =>
-				skill.tags.some((tag) => wantedTags.has(tag.toLowerCase())),
-			);
-		}
+		const skillsCatalog = filterSkillCatalogByTags(
+			loadSkillCatalog(this.capabilities.skillsDir, disabledSkills),
+			profile?.skillTags,
+		);
 		const frozenSkillsIndex = formatFrozenSkillsIndex(skillsCatalog);
 
 		const requestedPacks = input.enabledToolPacks ?? profile?.allowedToolPacks;
@@ -469,6 +467,16 @@ export class ConversationService implements HarnessPort {
 		if (!options.candidates || options.candidates.length === 0) {
 			throw new ValidationError("speculateConversation requires at least one candidate");
 		}
+		// Reject duplicate effective candidate IDs up front (explicit duplicates, or an explicit
+		// id colliding with a generated `cand_N` for another slot) so winner lookup by index is unambiguous.
+		const effectiveCandidateIds = options.candidates.map((c, i) => c.id?.trim() || `cand_${i + 1}`);
+		const seenCandidateIds = new Set<string>();
+		for (const candidateId of effectiveCandidateIds) {
+			if (seenCandidateIds.has(candidateId)) {
+				throw new ValidationError(`Duplicate candidate id "${candidateId}" in speculateConversation`);
+			}
+			seenCandidateIds.add(candidateId);
+		}
 		if (options.tenant) {
 			validateTenantContext(options.tenant);
 			await this.assertConversationOwner(options.tenant, conversationId);
@@ -481,12 +489,14 @@ export class ConversationService implements HarnessPort {
 		}
 
 		const concurrency = Math.max(1, Math.min(16, Math.floor(options.concurrency ?? 3)));
-		const baseLength = baseTranscript.length;
-		const branches: Array<SpeculativeBranchOutcome | undefined> = new Array(options.candidates.length);
+		// Retain candidateIndex alongside each outcome so the winner is resolved by index, never by
+		// re-matching a normalized candidate id against the options list.
+		const branchRecords: Array<{ readonly candidateIndex: number; readonly outcome: SpeculativeBranchOutcome } | undefined> =
+			new Array(options.candidates.length);
 
 		const runCandidate = async (index: number): Promise<void> => {
 			const candidate = options.candidates[index]!;
-			const candidateId = candidate.id?.trim() || `cand_${index + 1}`;
+			const candidateId = effectiveCandidateIds[index]!;
 			const forked = await this.forkConversation(conversationId, forkEntryId, {
 				...(options.tenant ? { tenant: options.tenant } : {}),
 				...(candidate.instructions !== undefined ? { instructions: candidate.instructions } : {}),
@@ -494,6 +504,13 @@ export class ConversationService implements HarnessPort {
 				...(candidate.maxTurns !== undefined ? { maxTurns: candidate.maxTurns } : {}),
 				...(candidate.enabledToolPacks ? { enabledToolPacks: candidate.enabledToolPacks } : {}),
 			});
+
+			// Delta is measured from the fork's own length at fork time — when forking at an earlier
+			// entry the fork transcript is shorter than the base transcript, so slicing by the base
+			// length would skip the branch's earliest new entries.
+			const forkConvId = parseId<ConversationId>(forked.conversationId, "conversationId");
+			const forkLengthBeforeSubmit = (await this.getTranscript(forked.conversationId)).length;
+			const verifierBefore = await this.harness.snapshot(VerifierDoc, forkConvId, BACKGROUND_CONTEXT);
 
 			const submission = await this.submitAndWait(
 				{
@@ -504,7 +521,7 @@ export class ConversationService implements HarnessPort {
 			);
 
 			const forkTranscript = await this.getTranscript(forked.conversationId);
-			const delta = forkTranscript.slice(baseLength);
+			const delta = forkTranscript.slice(forkLengthBeforeSubmit);
 			const toolCalls: string[] = [];
 			let toolErrors = 0;
 			for (const entry of delta) {
@@ -515,10 +532,16 @@ export class ConversationService implements HarnessPort {
 			}
 			const toolErrorRate = toolCalls.length > 0 ? toolErrors / toolCalls.length : 0;
 
-			const forkConvId = parseId<ConversationId>(forked.conversationId, "conversationId");
 			const verifierDoc = await this.harness.snapshot(VerifierDoc, forkConvId, BACKGROUND_CONTEXT);
-			const verifierRevisions = verifierDoc?.revised ?? 0;
-			const verifierPassed = submission.status === "done" && verifierRevisions === 0;
+			const verifierRevisions = Math.max(0, (verifierDoc?.revised ?? 0) - (verifierBefore?.revised ?? 0));
+			const verifierFailedOpenDelta = Math.max(
+				0,
+				(verifierDoc?.failedOpen ?? 0) - (verifierBefore?.failedOpen ?? 0),
+			);
+			// A verifier that failed open let the answer through unchecked — that is not a pass
+			// (the answer still stands; only the branch's verifierPassed flag changes).
+			const verifierPassed =
+				submission.status === "done" && verifierRevisions === 0 && verifierFailedOpenDelta === 0;
 
 			const baseOutcome = {
 				candidateId,
@@ -541,7 +564,7 @@ export class ConversationService implements HarnessPort {
 			};
 
 			const score = options.evaluator ? await options.evaluator(baseOutcome) : defaultScore();
-			branches[index] = { ...baseOutcome, score, promoted: false };
+			branchRecords[index] = { candidateIndex: index, outcome: { ...baseOutcome, score, promoted: false } };
 		};
 
 		let cursor = 0;
@@ -556,11 +579,18 @@ export class ConversationService implements HarnessPort {
 			}),
 		);
 
-		const completed = branches.filter((b): b is SpeculativeBranchOutcome => b !== undefined);
-		const ranked = [...completed].sort(
-			(a, b) => b.score - a.score || a.toolErrors - b.toolErrors || a.candidateId.localeCompare(b.candidateId),
+		const completed = branchRecords.filter(
+			(r): r is { readonly candidateIndex: number; readonly outcome: SpeculativeBranchOutcome } => r !== undefined,
 		);
-		const top = ranked[0];
+		const ranked = [...completed].sort(
+			(a, b) =>
+				b.outcome.score - a.outcome.score ||
+				a.outcome.toolErrors - b.outcome.toolErrors ||
+				a.outcome.candidateId.localeCompare(b.outcome.candidateId),
+		);
+		const topRecord = ranked[0];
+		const top = topRecord?.outcome;
+		const topCandidateIndex = topRecord?.candidateIndex;
 
 		let promotedEntryId: string | undefined;
 		if (options.promoteWinner && top && top.submission.status === "done" && top.submission.answerEntryId) {
@@ -569,9 +599,8 @@ export class ConversationService implements HarnessPort {
 				(tx) => tx.entry(AssistantEntry, winnerEntryId),
 				BACKGROUND_CONTEXT,
 			);
-			const winnerCandidate = options.candidates.find(
-				(c, i) => (c.id?.trim() || `cand_${i + 1}`) === top.candidateId,
-			);
+			const winnerCandidate =
+				topCandidateIndex !== undefined ? options.candidates[topCandidateIndex] : undefined;
 			const nowMs = this.now();
 			const promotedEntry = await baseConv.commit(async (tx) => {
 				if (winnerCandidate) {
@@ -603,8 +632,9 @@ export class ConversationService implements HarnessPort {
 		}
 
 		// Tag losing forks in ConversationMetaDoc metadata so downstream friction mining can distinguish them
-		for (const branch of completed) {
-			const isWinner = top !== undefined && branch.conversationId === top.conversationId;
+		for (const record of completed) {
+			const branch = record.outcome;
+			const isWinner = topCandidateIndex !== undefined && record.candidateIndex === topCandidateIndex;
 			try {
 				const forkConv = await this.harness.conversation(
 					parseId<ConversationId>(branch.conversationId, "conversationId"),
@@ -627,12 +657,18 @@ export class ConversationService implements HarnessPort {
 			}
 		}
 
-		const finalBranches = completed.map((b) =>
-			top && b.conversationId === top.conversationId && promotedEntryId !== undefined
-				? { ...b, promoted: true }
-				: b,
+		const finalBranches = completed.map((record) =>
+			topCandidateIndex !== undefined &&
+			record.candidateIndex === topCandidateIndex &&
+			promotedEntryId !== undefined
+				? { ...record.outcome, promoted: true }
+				: record.outcome,
 		);
-		const winner = top ? finalBranches.find((b) => b.conversationId === top.conversationId) : undefined;
+		const winnerCompletedIndex =
+			topCandidateIndex !== undefined
+				? completed.findIndex((r) => r.candidateIndex === topCandidateIndex)
+				: -1;
+		const winner = winnerCompletedIndex >= 0 ? finalBranches[winnerCompletedIndex] : undefined;
 
 		return {
 			baseConversationId: conversationId,
@@ -750,7 +786,7 @@ export class ConversationService implements HarnessPort {
 					this.capabilities.skillsDir,
 					meta.tenant.tenantId,
 					meta,
-					profile?.skillTags && profile.skillTags.length > 0 ? { skillTags: profile.skillTags } : undefined,
+					profile?.skillTags !== undefined ? { skillTags: profile.skillTags } : undefined,
 				),
 			]);
 			if (!corePatch.changed && !skillsPatch.changed) return;

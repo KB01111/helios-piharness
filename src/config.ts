@@ -375,7 +375,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		evalsDir: path.resolve(env.EVALS_DIR ?? "./evals"),
 		evalHarvestMinFriction: parsePositiveInt(env.EVAL_HARVEST_MIN_FRICTION, 3),
 		improvementSchedulerEnabled: parseBoolean(env.IMPROVEMENT_SCHEDULER_ENABLED, false),
-		improvementSchedulerIntervalMs: parseNonNegativeInt(env.IMPROVEMENT_SCHEDULER_INTERVAL_MS, 600_000),
+		improvementSchedulerIntervalMs: parseTimerIntAllowZero(env.IMPROVEMENT_SCHEDULER_INTERVAL_MS, 600_000),
 		improvementMinNewEpisodes: parsePositiveInt(env.IMPROVEMENT_MIN_NEW_EPISODES, 5),
 		improvementDailyMaxCostUsd: parseBudgetLimit("IMPROVEMENT_DAILY_MAX_COST_USD", env.IMPROVEMENT_DAILY_MAX_COST_USD, false),
 		improvementAutoPromoteMode:
@@ -485,6 +485,13 @@ function parseTimerInt(raw: string | undefined, fallback: number): number {
 	if (raw === undefined || raw.trim() === "") return fallback;
 	const parsed = Number.parseInt(raw, 10);
 	return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_NODE_TIMER_MS ? parsed : fallback;
+}
+
+/** Like `parseTimerInt`, but `0` is a valid value (disabled) instead of falling back to the default. */
+function parseTimerIntAllowZero(raw: string | undefined, fallback: number): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_NODE_TIMER_MS ? parsed : fallback;
 }
 
 function parseStringList(raw: string | undefined): string[] {

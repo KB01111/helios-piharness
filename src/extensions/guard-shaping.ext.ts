@@ -222,6 +222,38 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 		argsHash: hashToolArgs(args),
 	});
 
+	// Claimed-key handshake between beforeTool and afterTool. beforeTool sees validated/coerced
+	// arguments, while afterTool receives the original model-issued call — so recomputing the
+	// args hash in afterTool can miss the claimed key entirely (e.g. an optional arg present as
+	// explicit `null` originally but omitted after coercion). Stashing the ledger key claimed in
+	// beforeTool lets afterTool commit (and serve replay hits) under that exact key. Conversation
+	// ids are globally unique and tenant-bound (ConversationMetaDoc), so (conversationId, callId)
+	// keys the map; the stored ledger key itself carries the tenantId, keeping the ledger
+	// tenant-scoped. Entries are single-use (consumed by afterTool) and the map is bounded.
+	interface IdempotencyHandshake {
+		readonly ledgerKey: ToolIdempotencyKey;
+		readonly committedResult?: ToolExecutionResult;
+	}
+	const IDEMPOTENCY_HANDSHAKE_MAX = 1000;
+	const idempotencyHandshakes = new Map<string, IdempotencyHandshake>();
+	const handshakeMapKey = (conversationId: string, callId: string): string => `${conversationId} ${callId}`;
+	const stashHandshake = (entry: IdempotencyHandshake): void => {
+		const mapKey = handshakeMapKey(entry.ledgerKey.conversationId, entry.ledgerKey.callId);
+		idempotencyHandshakes.delete(mapKey);
+		idempotencyHandshakes.set(mapKey, entry);
+		while (idempotencyHandshakes.size > IDEMPOTENCY_HANDSHAKE_MAX) {
+			const oldest = idempotencyHandshakes.keys().next().value;
+			if (oldest === undefined) break;
+			idempotencyHandshakes.delete(oldest);
+		}
+	};
+	const consumeHandshake = (conversationId: string, callId: string): IdempotencyHandshake | undefined => {
+		const mapKey = handshakeMapKey(conversationId, callId);
+		const entry = idempotencyHandshakes.get(mapKey);
+		if (entry !== undefined) idempotencyHandshakes.delete(mapKey);
+		return entry;
+	};
+
 	return defineExtension({
 		name: "guard-shaping",
 		hooks: [
@@ -369,7 +401,14 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 					if (idempotencyLedger && shouldGuardIdempotency(call.name, callArgs)) {
 						const key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
 						const claim = idempotencyLedger.claim<ToolExecutionResult>(key, api.now());
+						if (claim.kind === "claimed") {
+							stashHandshake({ ledgerKey: key });
+						}
 						if (claim.kind === "committed") {
+							// Stash the committed result so afterTool serves it directly instead of
+							// re-looking it up — the ledger entry could expire between beforeTool and
+							// afterTool, and the recomputed args hash may not match the claimed one.
+							stashHandshake({ ledgerKey: key, committedResult: claim.result });
 							return { block: `${IDEMPOTENT_REPLAY_SENTINEL}:${key.argsHash}` };
 						}
 						if (claim.kind === "in_flight") {
@@ -391,19 +430,33 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 					}
 
 					const callArgs = (call.arguments ?? {}) as Record<string, unknown>;
-					const guardedForIdempotency = idempotencyLedger !== undefined && shouldGuardIdempotency(call.name, callArgs);
+					// Consume the beforeTool handshake (single-use; cleaned up here). When present it
+					// supersedes recomputation from these original arguments, whose hash may differ
+					// from the coerced-args hash claimed in beforeTool. Absent (e.g. after a restart),
+					// fall back to recomputing the key below.
+					const handshake = idempotencyLedger
+						? consumeHandshake(String(api.conversationId), call.id)
+						: undefined;
+					const guardedForIdempotency =
+						handshake !== undefined ||
+						(idempotencyLedger !== undefined && shouldGuardIdempotency(call.name, callArgs));
 
 					// 0. Short-circuit committed idempotent replay hit blocked in beforeTool with our internal sentinel
 					const isReplayHitSentinel =
-						guardedForIdempotency &&
+						idempotencyLedger !== undefined &&
 						(result.diagnostics ?? []).some(
 							(d) => d.code === "blocked" && typeof d.message === "string" && d.message.includes(IDEMPOTENT_REPLAY_SENTINEL),
 						);
 					if (isReplayHitSentinel && idempotencyLedger) {
-						const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
-						const tenantId = meta?.tenant.tenantId ?? "default";
-						const key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
-						const cached = idempotencyLedger.getCommitted<ToolExecutionResult>(key, api.now());
+						let cached: ToolExecutionResult | undefined = handshake?.committedResult;
+						if (!cached) {
+							const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+							const tenantId = meta?.tenant.tenantId ?? "default";
+							const key =
+								handshake?.ledgerKey ??
+								buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+							cached = idempotencyLedger.getCommitted<ToolExecutionResult>(key, api.now());
+						}
 						if (cached) {
 							return {
 								...cached,
@@ -430,9 +483,12 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 							return;
 						}
 						try {
-							const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
-							const tenantId = meta?.tenant.tenantId ?? "default";
-							const key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+							let key = handshake?.ledgerKey;
+							if (!key) {
+								const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
+								const tenantId = meta?.tenant.tenantId ?? "default";
+								key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+							}
 							idempotencyLedger.commit(key, finalResult, api.now());
 						} catch {
 							// Best effort: ledger write failure must never discard an already-completed tool result
@@ -520,11 +576,48 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 					const tenantId = meta?.tenant.tenantId ?? "default";
 					const userId = meta?.tenant.userId ?? "anonymous";
 
-					const artifact = await capabilities.artifacts.put(tenantId, userId, fullText, {
-						contentType: "text/plain; charset=utf-8",
-						sourceTool: call.name,
-						conversationId: String(api.conversationId),
-					});
+					let artifact: Awaited<ReturnType<typeof capabilities.artifacts.put>>;
+					try {
+						artifact = await capabilities.artifacts.put(tenantId, userId, fullText, {
+							contentType: "text/plain; charset=utf-8",
+							sourceTool: call.name,
+							conversationId: String(api.conversationId),
+						});
+					} catch {
+						// Artifact storage failed: `fullText` is already secret-redacted above, so commit and
+						// return a bounded head/tail preview instead of discarding the completed tool result.
+						// No artifact id exists — the diagnostic records the offload failure.
+						const notice = [
+							`\n\n[Output truncated: ${totalBytes} bytes exceeded ${maxBytes}-byte cap.]`,
+							`Artifact offload failed; returning a bounded preview instead of the full output.`,
+						].join("\n");
+						const noticeBytes = Buffer.byteLength(notice, "utf8");
+						const previewBudget = Math.max(512, maxBytes - noticeBytes - 64);
+						const { head, tail } = truncateUtf8HeadTail(fullText, previewBudget);
+						const fallbackText = `${head}\n\n... [truncated ${totalBytes} bytes total] ...\n\n${tail}${notice}`;
+						const fallback: ToolExecutionResult = {
+							...result,
+							output: [{ type: "text", text: fallbackText }, ...nonTextBlocks],
+							details: {
+								...existingDetails,
+								...extraDetails,
+								artifactOffloadFailed: true,
+								originalBytes: totalBytes,
+								cappedBytes: maxBytes,
+							} as ToolExecutionResult["details"],
+							diagnostics: [
+								...(result.diagnostics ?? []),
+								...extraDiagnostics,
+								{
+									severity: "warn",
+									code: "artifact_offload_failed",
+									message: `Tool "${call.name}" output (${totalBytes} bytes) exceeded the ${maxBytes}-byte cap and could not be offloaded to an artifact; returning a bounded preview.`,
+								},
+							],
+						};
+						await commitIdempotencyIfEligible(fallback);
+						return fallback;
+					}
 
 					const notice = [
 						`\n\n[Output truncated: ${totalBytes} bytes exceeded ${maxBytes}-byte cap.]`,

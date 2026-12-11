@@ -237,6 +237,25 @@ export function buildFrozenSkillsIndexPatch(
 	return { changed: true, frozenSkillsIndex: rendered };
 }
 
+/** Normalizes skill tags for matching: trimmed, lowercased, blanks dropped. */
+export function normalizeSkillTags(skillTags: readonly string[] | undefined): string[] {
+	return (skillTags ?? []).map((tag) => tag.trim().toLowerCase()).filter(Boolean);
+}
+
+/**
+ * Filters a skill catalog by tags. `skillTags === undefined` means "no tag filter" (whole catalog);
+ * any defined value — including an empty array — is a filter, so `[]` yields an empty catalog.
+ * Tags are normalized via `normalizeSkillTags` on both sides so callers cannot drift.
+ */
+export function filterSkillCatalogByTags<T extends { readonly tags: readonly string[] }>(
+	catalog: readonly T[],
+	skillTags: readonly string[] | undefined,
+): T[] {
+	if (skillTags === undefined) return [...catalog];
+	const wantedTags = new Set(normalizeSkillTags(skillTags));
+	return catalog.filter((skill) => skill.tags.some((tag) => wantedTags.has(tag.trim().toLowerCase())));
+}
+
 /**
  * Loads the enabled skill catalog (filtering out Skill Dojo-disabled skills and optional profile tags)
  * and builds the refresh patch (see `buildFrozenSkillsIndexPatch`).
@@ -249,12 +268,9 @@ export async function refreshFrozenSkillsIndex(
 	options?: { readonly skillTags?: readonly string[] },
 ): Promise<FrozenSkillsIndexPatch> {
 	const disabledSkills = await telemetry.listDisabledSkills(tenantId);
-	let catalog = loadSkillCatalog(skillsDir, disabledSkills);
-	if (options?.skillTags && options.skillTags.length > 0) {
-		const wantedTags = new Set(options.skillTags.map((t) => t.toLowerCase()));
-		catalog = catalog.filter((skill) => skill.tags.some((tag) => wantedTags.has(tag.toLowerCase())));
-	}
-	return buildFrozenSkillsIndexPatch(current, catalog);
+	const catalog = loadSkillCatalog(skillsDir, disabledSkills);
+	const filtered = filterSkillCatalogByTags(catalog, options?.skillTags);
+	return buildFrozenSkillsIndexPatch(current, filtered);
 }
 
 export function serializeTenantForDoc(tenant: TenantContext): ConversationMetaState["tenant"] {

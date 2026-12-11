@@ -88,9 +88,11 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 		];
 		fs.writeFileSync(path.join(evalsDir, "cases", "base.json"), JSON.stringify(baseCases, null, 2));
 
+		let composerInvocations = 0;
 		const fastComposerClient: FastModelClient = {
 			completeJson: async <T>(_sys: string, user: string) => {
 				if (user.includes("<contrasts>")) {
+					composerInvocations += 1;
 					return {
 						rawText: "{}",
 						parsed: {
@@ -198,6 +200,8 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 			expect(tick1.triggered).toHaveLength(1);
 			expect(tick1.triggered[0]!.status).toBe("proposed");
 			expect(tick1.autoActivated).toHaveLength(1);
+			// The contrastive composer must actually run — the win must not be provable by a static candidate alone
+			expect(composerInvocations).toBeGreaterThanOrEqual(1);
 
 			// LessonLedger captured winning lessons
 			const lessons = runtime.lessonLedger.list({ tenantId: TENANT.tenantId, target: "tool-guidance" });
@@ -281,7 +285,7 @@ describe("Workstreams 3 & 4: Autonomous Harness² self-improvement, security gat
 		const evalsDir = path.join(root, "evals");
 
 		const runtime = await bootstrapHarness({
-			config: { piDbPath: ":memory:", appDbPath: ":memory:", useMockModels: true, evalsDir },
+			config: { piDbPath: ":memory:", appDbPath: ":memory:", useMockModels: true, evalsDir, skillsDir: path.join(root, "skills") },
 			sleepCycleScheduler: false,
 			improvements: false,
 		});

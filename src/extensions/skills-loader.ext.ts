@@ -14,6 +14,22 @@ export interface SkillFrontmatter {
 	readonly filePath: string;
 }
 
+/**
+ * Strips a trailing unquoted ` #...` comment from a frontmatter value, then quote-strips.
+ * A `#` inside a quoted value is data, not a comment (e.g. `status: "proposed" # draft`).
+ */
+function stripFrontmatterValue(rawValue: string): string {
+	const trimmed = rawValue.trim();
+	const first = trimmed[0];
+	if (first === '"' || first === "'") {
+		const end = trimmed.indexOf(first, 1);
+		if (end > 0) return trimmed.slice(1, end);
+	}
+	const commentIndex = trimmed.indexOf(" #");
+	const withoutComment = commentIndex >= 0 ? trimmed.slice(0, commentIndex).trim() : trimmed;
+	return withoutComment.replace(/^["']|["']$/g, "");
+}
+
 function parseFrontmatter(raw: string): { metadata: Record<string, string>; body: string } {
 	const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
 	if (!match) {
@@ -29,7 +45,7 @@ function parseFrontmatter(raw: string): { metadata: Record<string, string>; body
 		const colon = trimmed.indexOf(":");
 		if (colon <= 0) continue;
 		const key = trimmed.slice(0, colon).trim();
-		const value = trimmed.slice(colon + 1).trim().replace(/^["']|["']$/g, "");
+		const value = stripFrontmatterValue(trimmed.slice(colon + 1));
 		metadata[key] = value;
 	}
 

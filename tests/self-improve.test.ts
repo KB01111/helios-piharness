@@ -18,7 +18,9 @@ import {
 import { createHttpServer } from "../src/transport/http-server.js";
 import { trustedHeadersAuth } from "../src/transport/auth.js";
 
-const ADMIN: TenantContext = { tenantId: "ops", userId: "alice", permissions: [...DEFAULT_PERMISSIONS, "admin:improvements"] };
+// Global tenant "*": only global records may be applied into the process-wide prompt/tool
+// registries (tenant-scoped records are contained until per-tenant application exists).
+const ADMIN: TenantContext = { tenantId: "*", userId: "alice", permissions: [...DEFAULT_PERMISSIONS, "admin:improvements"] };
 const PLAIN: TenantContext = { tenantId: "ops", userId: "bob", permissions: [...DEFAULT_PERMISSIONS] };
 const EVAL_TENANT: TenantContext = { tenantId: "eval", userId: "eval", permissions: [...DEFAULT_PERMISSIONS] };
 
@@ -44,7 +46,15 @@ const promptSensitiveModel: TestModelHandler = (request) => {
 };
 
 function caseJson(id: string, split: "evolve" | "held_out", expected: string) {
-	return { id, name: id, split, tenant: EVAL_TENANT, evalPrompt: `question ${id}`, expectedSubstrings: [expected] };
+	return {
+		id,
+		name: id,
+		split,
+		tenant: EVAL_TENANT,
+		visibility: "shared",
+		evalPrompt: `question ${id}`,
+		expectedSubstrings: [expected],
+	};
 }
 
 describe("gate, lint and store", () => {
@@ -219,7 +229,7 @@ describe("self-improvement loop end to end", () => {
 			// A non-admin cannot approve; an admin can.
 			expect(() => improvements.approve(PLAIN, report.record!.id)).toThrow(/Missing permission/);
 			const approved = improvements.approve(ADMIN, report.record!.id, "looks right");
-			expect(approved).toMatchObject({ status: "active", decidedBy: "ops/alice" });
+			expect(approved).toMatchObject({ status: "active", decidedBy: "*/alice" });
 
 			const fresh = await rt.harness.createConversation({ tenant: PLAIN });
 			const after = await rt.harness.submitAndWait({ conversationId: fresh.conversationId, content: "hello" });

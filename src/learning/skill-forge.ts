@@ -109,6 +109,21 @@ const DISTILL_SYSTEM_PROMPT = [
 	'Reply with JSON only: {"description":"one line","whenToUse":"1-2 sentences","parameterConventions":"concise bullet or sentence","failureModes":"concise bullet or sentence","steps":["step 1","step 2"]}',
 ].join("\n");
 
+/** Extracts the frontmatter `description:` value (mirrors skills-loader parseFrontmatter), or undefined when absent. */
+function parseFrontmatterDescription(markdown: string): string | undefined {
+	const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+	if (!match) return undefined;
+	for (const line of (match[1] ?? "").split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed || trimmed.startsWith("#")) continue;
+		const colon = trimmed.indexOf(":");
+		if (colon <= 0) continue;
+		if (trimmed.slice(0, colon).trim() !== "description") continue;
+		return trimmed.slice(colon + 1).trim().replace(/^["']|["']$/g, "");
+	}
+	return undefined;
+}
+
 function matchesSequence(toolNames: readonly string[], sequence: readonly string[]): boolean {
 	if (sequence.length === 0 || toolNames.length < sequence.length) return false;
 	for (let i = 0; i <= toolNames.length - sequence.length; i++) {
@@ -254,7 +269,13 @@ export class SkillForge {
 		options?: { readonly signal?: AbortSignal },
 	): Promise<MinedWorkflow> {
 		const matching = episodes.filter((ep) => {
-			const names = ep.toolTrace.map((t) => t.toolName);
+			// Canonicalize with the forge's collapseImmediateRepeats option before matching, so
+			// a trace like [a, a, b, c] matches a mined [a, b, c] sequence when repeats were
+			// collapsed at mine time. The original trace is kept for arg-key summarization below.
+			const names = canonicalizeSequence(
+				ep.toolTrace.map((t) => t.toolName),
+				this.collapseImmediateRepeats,
+			);
 			return matchesSequence(names, workflow.sequence);
 		});
 		const successful = matching.filter((ep) => ep.frictionScore === 0 && ep.toolTrace.every((t) => !t.isError));
@@ -326,15 +347,22 @@ export class SkillForge {
 					...(steps && steps.length > 0 ? { steps } : {}),
 				});
 
-				// Screen distilled body through prompt-injection & policy lint before accepting
+				// Screen distilled body AND frontmatter description through prompt-injection &
+				// policy lint before accepting (the description lands in the frozen skills
+				// index, so a poisoned description must fall back to the template too).
 				const bodyOnly = rendered.replace(/^---[\s\S]*?---\r?\n?/, "");
-				const lint = lintAddendum(bodyOnly, undefined, { target: "skill-draft" });
-				if (lint.ok) {
+				const bodyLint = lintAddendum(bodyOnly, undefined, { target: "skill-draft" });
+				const description = parseFrontmatterDescription(rendered);
+				const descriptionLint =
+					description !== undefined ? lintAddendum(description, undefined, { target: "skill-draft" }) : undefined;
+				if (bodyLint.ok && (descriptionLint === undefined || descriptionLint.ok)) {
 					return { ...workflow, draftSkillMarkdown: rendered };
 				}
 			}
-		} catch {
-			// Fail-open to deterministic template
+		} catch (error) {
+			// An aborted distill must surface to the caller, not silently become a fallback draft.
+			if (options?.signal?.aborted) throw error;
+			// Otherwise fail-open to deterministic template
 		}
 
 		return { ...workflow, draftSkillMarkdown: fallbackMarkdown };

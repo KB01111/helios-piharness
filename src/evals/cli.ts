@@ -39,7 +39,15 @@ async function main(): Promise<void> {
 	// A durable retry backoff is an unref'd timer; without a live handle Node would exit silently mid-run.
 	const keepAlive = setInterval(() => undefined, 1_000);
 	try {
-		const runner = new ReplayEvalRunner({ harness: runtime.harness, testModel: runtime.testModel });
+		// Live runs judge open-world rubric cases with the fast model when one is available;
+		// offline deterministic runs need no judge (committed cases carry exact expectations).
+		// Case loading stays intentionally unfiltered here: `npm run eval` runs the whole
+		// committed suite by design, regardless of per-tenant visibility.
+		const runner = new ReplayEvalRunner({
+			harness: runtime.harness,
+			testModel: runtime.testModel,
+			...(live && runtime.capabilities.fastModel ? { judge: runtime.capabilities.fastModel } : {}),
+		});
 		if (live) {
 			// Stream each case as it finishes (free/real models are slow) and bound every case with a timeout.
 			const caseTimeoutMs = Number(process.env.EVAL_CASE_TIMEOUT_MS ?? 240_000);

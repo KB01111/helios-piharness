@@ -93,6 +93,9 @@ export function parseEvalCase(raw: unknown, where = "case"): EvalCase {
 	if (raw.split !== "evolve" && raw.split !== "held_out") {
 		throw new EvalSetError(`${where}.split must be "evolve" or "held_out"`);
 	}
+	if (raw.visibility !== undefined && raw.visibility !== "private" && raw.visibility !== "shared") {
+		throw new EvalSetError(`${where}.visibility must be "private" or "shared"`);
+	}
 	let seedTurns: EvalSeedTurn[] | undefined;
 	if (raw.seedTurns !== undefined) {
 		if (!Array.isArray(raw.seedTurns)) throw new EvalSetError(`${where}.seedTurns must be an array`);
@@ -121,6 +124,7 @@ export function parseEvalCase(raw: unknown, where = "case"): EvalCase {
 		name: raw.name as string,
 		split: raw.split as EvalSplit,
 		tenant: parseTenant(raw.tenant, `${where}.tenant`),
+		...(raw.visibility !== undefined ? { visibility: raw.visibility as "private" | "shared" } : {}),
 		...(seedTurns ? { seedTurns } : {}),
 		evalPrompt: raw.evalPrompt as string,
 		...(scripted ? { scriptedResponses: scripted } : {}),
@@ -137,6 +141,15 @@ export function parseEvalCase(raw: unknown, where = "case"): EvalCase {
 export function parseEvalCases(raw: unknown, where = "cases"): EvalCase[] {
 	const list = Array.isArray(raw) ? raw : [raw];
 	return list.map((item, i) => parseEvalCase(item, Array.isArray(raw) ? `${where}[${i}]` : where));
+}
+
+/**
+ * Tenant-isolation gate for replaying a committed/staged case on behalf of `tenantId`:
+ * the owning tenant always may; other tenants may only replay cases explicitly marked
+ * `"shared"` (committed fixtures). `undefined` visibility is private.
+ */
+export function isEvalCaseVisibleToTenant(c: EvalCase, tenantId: string): boolean {
+	return c.tenant.tenantId === tenantId || c.visibility === "shared";
 }
 
 export interface LoadedEvalSet {

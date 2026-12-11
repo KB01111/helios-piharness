@@ -499,6 +499,27 @@ export function createCaptureTelemetryExtension(capabilities: AppCapabilities): 
 
 					const firstDiagCode = result.diagnostics?.find((d) => d.code !== undefined)?.code;
 
+					// Legacy attribution for telemetry stores without the run-level recorder
+					// (`recordSkillRunOutcome` absent): carry the skill name on the tool invocation
+					// itself so skill health still records skill_read outcomes. When the run recorder
+					// exists it owns attribution in CaptureEpisodeTask — omit skillName here to avoid
+					// double-counting the same skill_read as both a tool and a run outcome.
+					let legacySkillName: string | undefined;
+					if (!capabilities.telemetry.recordSkillRunOutcome && call.name === "skill_read") {
+						const argName = (call.arguments as Record<string, unknown> | undefined)?.name;
+						if (typeof argName === "string" && argName.trim().length > 0) {
+							legacySkillName = argName.trim();
+						} else {
+							const details =
+								result.details && typeof result.details === "object" && !Array.isArray(result.details)
+									? (result.details as { skillName?: unknown })
+									: undefined;
+							if (typeof details?.skillName === "string" && details.skillName.trim().length > 0) {
+								legacySkillName = details.skillName.trim();
+							}
+						}
+					}
+
 					// Record tool-level telemetry only here; skill-level health is attributed per run
 					// inside CaptureEpisodeTask so Skill Dojo measures run outcomes rather than raw skill_read I/O.
 					await capabilities.telemetry.recordToolInvocation({
@@ -507,6 +528,7 @@ export function createCaptureTelemetryExtension(capabilities: AppCapabilities): 
 						conversationId: String(api.conversationId),
 						callId: call.id,
 						toolName: call.name,
+						...(legacySkillName ? { skillName: legacySkillName } : {}),
 						isError: result.isError === true,
 						...(firstDiagCode ? { diagnosticCode: firstDiagCode } : {}),
 						createdAt: api.now(),

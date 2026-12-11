@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig, type AppConfig } from "./config.js";
 import { ADMIN_PERMISSIONS, DEFAULT_PERMISSIONS } from "./contracts/tenant-context.js";
 import { checkAgainstBaseline, loadEvalSet, readBaseline, writeBaseline } from "./evals/eval-set.js";
-import { FrictionEvalHarvester } from "./evals/harvester.js";
+import { FrictionEvalHarvester, listStagedEvals } from "./evals/harvester.js";
 import { ReplayEvalRunner } from "./evals/replay-runner.js";
 import { aggregateParetoMetrics, type EvalCaseResult } from "./evals/types.js";
 import { loadSkillCatalog } from "./extensions/skills-loader.ext.js";
@@ -12,7 +12,12 @@ import { IMPROVEMENT_TARGETS, type ImprovementTarget } from "./learning/self-imp
 import type { ImprovementRunMode } from "./learning/self-improve/self-improver.js";
 import { SimLog, type SimLogOutcome } from "./learning/sim-log.js";
 import { SkillDojo } from "./learning/skill-dojo.js";
-import { listProposedSkills, promoteProposedSkill, rejectProposedSkill } from "./learning/skill-promotion.js";
+import {
+	gateProposedSkillWithEval,
+	listProposedSkills,
+	promoteProposedSkill,
+	rejectProposedSkill,
+} from "./learning/skill-promotion.js";
 import { AppDatabase } from "./memory/db.js";
 import { SqliteTelemetryStore } from "./memory/sqlite-memory.js";
 
@@ -66,6 +71,8 @@ const HELP_TEXT = [
 	"      Show Skill Dojo health metrics (including run-level error rates).",
 	"  skills promote <name>",
 	"      Promote a proposed skill from _proposed/ to active.",
+	"  skills gate <name> [--live]",
+	"      Run the replay-eval gate for a proposed skill before promotion (exit 0 only when the gate passes).",
 	"  skills reject <name>",
 	"      Reject a proposed skill and write a tombstone.",
 	"  skills reenable <name> [--tenant <id>] [--reason <text>]",
@@ -246,6 +253,7 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
 			sleepCycleScheduler: false,
 			improvementScheduler: false,
 		});
+		const keepAlive = setInterval(() => undefined, 1_000);
 		try {
 			if (!runtime.improvements) {
 				stderr("Self-improvement service is unavailable\n");
@@ -265,6 +273,7 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
 			stdout(`${JSON.stringify(report, null, 2)}\n`);
 			return report.status === "eval_set_invalid" ? 1 : 0;
 		} finally {
+			clearInterval(keepAlive);
 			await runtime.close();
 		}
 	}
@@ -290,6 +299,71 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
 			const promoted = promoteProposedSkill(config.skillsDir, name);
 			stdout(`${JSON.stringify({ promoted: true, ...promoted }, null, 2)}\n`);
 			return 0;
+		}
+		if (sub === "gate") {
+			const name = subArgs[0];
+			if (!name || name.startsWith("--")) {
+				stderr("Usage: skills gate <name> [--live]\n");
+				return 1;
+			}
+			const live = hasFlag(subArgs, "--live");
+			if (live && !hasProviderKey(env)) {
+				stderr("--live needs a provider API key; refusing to run on mock model\n");
+				return 1;
+			}
+			const effectiveConfig = resolveCliConfig(env, live);
+			if (
+				live &&
+				(effectiveConfig.mainModel.provider === "test" ||
+					effectiveConfig.fastModel.provider === "test" ||
+					effectiveConfig.fastModelFallbacks.some((f) => f.provider === "test"))
+			) {
+				stderr("--live resolved to the test/mock model specs; set MAIN_MODEL/FAST_MODEL to a real provider:model\n");
+				return 1;
+			}
+
+			let runtime: Awaited<ReturnType<typeof bootstrapHarness>>;
+			try {
+				runtime = await bootstrapHarness({
+					config: {
+						...effectiveConfig,
+						piDbPath: ":memory:",
+						appDbPath: ":memory:",
+						sleepCycleSchedulerEnabled: false,
+						improvementSchedulerEnabled: false,
+					},
+					improvements: false,
+					applyActiveImprovements: false,
+					sleepCycleScheduler: false,
+				});
+			} catch (error: unknown) {
+				stderr(`${error instanceof Error ? error.message : String(error)}\n`);
+				return 1;
+			}
+			const keepAlive = setInterval(() => undefined, 1_000);
+			try {
+				const { cases: committedCases } = loadEvalSet(path.join(effectiveConfig.evalsDir, "cases"));
+				const stagedCases = listStagedEvals(effectiveConfig.evalsDir).map((record) => record.evalCase);
+				const runner = new ReplayEvalRunner({
+					harness: runtime.harness,
+					testModel: runtime.testModel,
+					...(live ? { judge: runtime.capabilities.fastModel } : {}),
+				});
+				const result = await gateProposedSkillWithEval(
+					effectiveConfig.skillsDir,
+					name,
+					runner,
+					[...committedCases, ...stagedCases],
+				);
+				stdout(`${JSON.stringify(result, null, 2)}\n`);
+				return result.passed ? 0 : 1;
+			} catch (error: unknown) {
+				stderr(`${error instanceof Error ? error.message : String(error)}\n`);
+				return 1;
+			} finally {
+				clearInterval(keepAlive);
+				await runtime.close();
+			}
 		}
 		if (sub === "reject") {
 			const name = subArgs[0];
@@ -330,7 +404,7 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
 				appDb.close();
 			}
 		}
-		stderr(`Unknown skills subcommand "${sub ?? ""}". Expected list|health|promote|reject|reenable.\n`);
+		stderr(`Unknown skills subcommand "${sub ?? ""}". Expected list|health|promote|gate|reject|reenable.\n`);
 		return 1;
 	}
 

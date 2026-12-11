@@ -46,7 +46,12 @@ function buildUserPrompt(context: ProposalContext): string {
 						: ["- none"]),
 					"Cautionary/reverted patterns from prior cycles (avoid repeating these):",
 					...(cautionaryLessons.length > 0
-						? cautionaryLessons.map((l) => `- [reversions=${l.reversionCount}] (${l.failurePattern}): ${l.lesson}`)
+						? cautionaryLessons.map(
+								// Cautionary text lives in its own column; fall back to `lesson` only for
+								// legacy rows that never won (winCount === 0) and carry no cautionary text.
+								(l) =>
+									`- [reversions=${l.reversionCount}] (${l.failurePattern}): ${l.cautionaryLesson || (l.winCount === 0 ? l.lesson : "")}`,
+							)
 						: ["- none"]),
 					"</lessons>",
 				].join("\n")
@@ -78,7 +83,6 @@ export class FastModelProposer implements CandidateProposer {
 	constructor(private readonly client: FastModelClient) {}
 
 	async propose(context: ProposalContext): Promise<readonly CandidateDraft[]> {
-		const defaultTarget: ImprovementTarget = context.target ?? "core-prompt";
 		const result = await this.client.completeJson<{ candidates?: unknown }>(SYSTEM_PROMPT, buildUserPrompt(context));
 		const list = result.parsed?.candidates;
 		if (!Array.isArray(list)) return [];
@@ -88,7 +92,9 @@ export class FastModelProposer implements CandidateProposer {
 			const { scope, hypothesis, addendum, target, toolName, skillName } = item as Record<string, unknown>;
 			if ((scope !== "invariant" && scope !== "domain") || typeof hypothesis !== "string" || typeof addendum !== "string") continue;
 			if (!hypothesis.trim() || !addendum.trim()) continue;
-			const resolvedTarget = parseTarget(target, defaultTarget);
+			// An explicitly requested target always wins over whatever the model returned;
+			// only without an explicit request may the model choose the surface.
+			const resolvedTarget = context.target ?? parseTarget(target, "core-prompt");
 			drafts.push({
 				target: resolvedTarget,
 				...(typeof toolName === "string" && toolName.trim() ? { toolName: toolName.trim() } : {}),

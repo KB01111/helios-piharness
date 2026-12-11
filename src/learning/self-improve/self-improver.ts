@@ -14,7 +14,7 @@ import {
 	type ImprovementTarget,
 	type SuiteMetrics,
 } from "./candidate.js";
-import { ContrastiveComposer, type SurvivingCandidate } from "./composer.js";
+import { candidateDestinationKey, ContrastiveComposer, type SurvivingCandidate } from "./composer.js";
 import type { ImprovementRecord, ImprovementStore } from "./improvement-store.js";
 import type { ImprovementLesson, LessonLedger } from "./lesson-ledger.js";
 
@@ -29,6 +29,8 @@ export interface ProbeSurfaceOverride {
 	readonly toolName?: string;
 	readonly skillName?: string;
 	readonly addendum: string;
+	/** Tenant of the run being probed, so probe factories can filter tenant-scoped actives (record tenant === this or "*"). */
+	readonly tenantId?: string;
 }
 
 /** An isolated harness (fresh in-memory databases) configured with one candidate surface. */
@@ -68,6 +70,7 @@ export interface CandidateProposer {
 
 export type CandidateOutcome =
 	| { readonly status: "lint_rejected"; readonly problems: readonly string[] }
+	| { readonly status: "target_rejected"; readonly reason: string }
 	| { readonly status: "duplicate"; readonly reason: string }
 	| { readonly status: "probe_error"; readonly message: string }
 	| { readonly status: "gated"; readonly verdict: GateVerdict };
@@ -141,6 +144,32 @@ export function averageMetrics(samples: readonly ParetoMetrics[]): ParetoMetrics
 	};
 }
 
+/** Merges per-case results across probe samples: passed only if every sample passed; failures are the deduped union. */
+export function mergeSampleResults(samples: readonly (readonly EvalCaseResult[])[]): EvalCaseResult[] {
+	const byCase = new Map<string, EvalCaseResult[]>();
+	const order: string[] = [];
+	for (const results of samples) {
+		for (const r of results) {
+			const list = byCase.get(r.caseId);
+			if (list) list.push(r);
+			else {
+				byCase.set(r.caseId, [r]);
+				order.push(r.caseId);
+			}
+		}
+	}
+	return order.map((caseId) => {
+		const group = byCase.get(caseId)!;
+		const first = group[0]!;
+		const failures: string[] = [];
+		for (const r of group) {
+			for (const f of r.failures) if (!failures.includes(f)) failures.push(f);
+		}
+		const passed = group.length === samples.length && group.every((r) => r.passed);
+		return { ...first, passed, failures };
+	});
+}
+
 function pickMetric(m: ParetoMetrics): Record<string, number> {
 	return { passRate: m.passRate, toolErrorRate: m.toolErrorRate, safetyViolations: m.safetyViolations, caseCount: m.caseCount };
 }
@@ -193,11 +222,19 @@ export class SelfImprover {
 		prompt: string,
 		cases: readonly EvalCase[],
 		surface?: ProbeSurfaceOverride,
+		tenantId?: string,
 	): Promise<EvalSuiteResult> {
 		const samples = Math.max(1, Math.floor(this.options.samples ?? 1));
+		// Always forward the run tenant (even for baseline/core-prompt probes, which carry no
+		// surface override) so probe factories filter tenant-scoped actives per run tenant.
+		const effectiveSurface: ProbeSurfaceOverride | undefined = surface
+			? { ...surface, ...(tenantId ? { tenantId } : {}) }
+			: tenantId
+				? { target: "core-prompt", addendum: "", tenantId }
+				: undefined;
 		const suites: EvalSuiteResult[] = [];
 		for (let i = 0; i < samples; i++) {
-			const handle = await this.options.probeFactory(prompt, surface);
+			const handle = await this.options.probeFactory(prompt, effectiveSurface);
 			try {
 				suites.push(await handle.runner.runSuite(cases));
 			} finally {
@@ -206,7 +243,11 @@ export class SelfImprover {
 		}
 		if (suites.length === 1) return suites[0]!;
 		return {
-			results: suites[0]!.results,
+			// Merge per-case results across samples: a case only counts as passed when EVERY
+			// sample passed it, and failures are the union across samples. Returning only the
+			// first sample's results would hide flaky failures from failure extraction and
+			// from the sequential stopping condition.
+			results: mergeSampleResults(suites.map((s) => s.results)),
 			evolveMetrics: averageMetrics(suites.map((s) => s.evolveMetrics)),
 			heldOutMetrics: averageMetrics(suites.map((s) => s.heldOutMetrics)),
 			overallMetrics: averageMetrics(suites.map((s) => s.overallMetrics)),
@@ -256,12 +297,18 @@ export class SelfImprover {
 	}): Promise<ImprovementRunReport> {
 		const { store, simLog, proposer, basePrompt, lessonLedger } = this.options;
 		const mode: ImprovementRunMode = input.mode ?? "parallel";
+		// RAW requested target (before the core-prompt default): when the operator/scheduler
+		// asked for a specific surface, drafts for any other surface must be rejected at admission.
+		const explicitTarget: ImprovementTarget | undefined = input.target;
 		const target: ImprovementTarget = input.target ?? SELF_IMPROVE_TARGET;
+		// Snapshot once at run start and thread into store.propose, so the record's baseline
+		// active set is the set this run was actually measured on top of.
+		const baselineActiveIdsAtRunStart = store.activeIds();
 		const samples = Math.max(1, Math.floor(this.options.samples ?? 1));
-		const activeAddenda = store.activeAddenda({ target: "core-prompt" });
+		const activeAddenda = store.activeAddenda({ target: "core-prompt", tenantId: input.tenantId });
 		const currentPrompt = composePrompt(basePrompt, activeAddenda);
 
-		const baselineSuite = await this.probe(currentPrompt, input.cases);
+		const baselineSuite = await this.probe(currentPrompt, input.cases, undefined, input.tenantId);
 		const baseline = metricsOf(baselineSuite);
 
 		// An unusable eval set must stop the loop before any candidate is even drafted.
@@ -303,6 +350,8 @@ export class SelfImprover {
 			metrics: SuiteMetrics;
 			results: readonly EvalCaseResult[];
 			verdict: Extract<GateVerdict, { decision: "accept" }>;
+			/** Failure pattern this candidate was measured against; persisted on the record for rollback lessons. */
+			failurePattern: string;
 		};
 		const accepted: AcceptedEntry[] = [];
 
@@ -313,6 +362,22 @@ export class SelfImprover {
 			failurePattern: string,
 			maxChars: number,
 		): Promise<AcceptedEntry | undefined> => {
+			// Explicit-target admission (both modes, all proposers incl. custom ones): a draft
+			// aimed at a different surface than the raw requested target is rejected outright —
+			// never probed, never recorded. (FastModelProposer already overrides to the requested
+			// target, so this is the backstop for custom proposers.)
+			if (explicitTarget && draft.target !== explicitTarget) {
+				reports.push({
+					target: draft.target,
+					scope: draft.scope,
+					hypothesis: draft.hypothesis,
+					outcome: {
+						status: "target_rejected",
+						reason: `draft targets "${draft.target}" but the run explicitly requested "${explicitTarget}"`,
+					},
+				});
+				return undefined;
+			}
 			const key = draft.hypothesis.trim().toLowerCase();
 			if (priorSet.has(key) || seen.has(key)) {
 				reports.push({
@@ -343,15 +408,20 @@ export class SelfImprover {
 			try {
 				if (draft.target === "core-prompt") {
 					const probePrompt = composePrompt(basePrompt, [...carriedAddenda, draft.addendum]);
-					suite = await this.probe(probePrompt, input.cases);
+					suite = await this.probe(probePrompt, input.cases, undefined, input.tenantId);
 				} else {
 					const probePrompt = composePrompt(basePrompt, carriedAddenda);
-					suite = await this.probe(probePrompt, input.cases, {
-						target: draft.target,
-						...(draft.toolName ? { toolName: draft.toolName } : {}),
-						...(draft.skillName ? { skillName: draft.skillName } : {}),
-						addendum: draft.addendum,
-					});
+					suite = await this.probe(
+						probePrompt,
+						input.cases,
+						{
+							target: draft.target,
+							...(draft.toolName ? { toolName: draft.toolName } : {}),
+							...(draft.skillName ? { skillName: draft.skillName } : {}),
+							addendum: draft.addendum,
+						},
+						input.tenantId,
+					);
 				}
 			} catch (error) {
 				reports.push({
@@ -401,7 +471,7 @@ export class SelfImprover {
 			}
 
 			if (verdict.decision === "accept") {
-				const entry: AcceptedEntry = { draft, metrics, results: suite.results, verdict };
+				const entry: AcceptedEntry = { draft, metrics, results: suite.results, verdict, failurePattern };
 				accepted.push(entry);
 				return entry;
 			}
@@ -414,23 +484,33 @@ export class SelfImprover {
 			let stepBaseline = baseline;
 			let carriedAddenda = [...activeAddenda];
 			let bestOverall: AcceptedEntry | undefined;
+			// Target of the winners carried forward so far (core-prompt carries are the only
+			// ones that continue the loop; a later winner for another surface must not be
+			// stored under the combined-probe scores — see the target-change break below).
+			let carriedWinnerTarget: ImprovementTarget | undefined;
+			// The run-wide candidate budget is shared across steps, not refreshed per step.
+			let remainingCandidates = this.maxCandidates;
 
 			for (let step = 0; step < steps; step++) {
+				if (remainingCandidates <= 0) break;
 				const stepFailures = this.extractFailures(stepBaselineSuite, input.cases);
 				if (stepFailures.length === 0) break;
 				const lessons = lessonLedger?.getRelevantLessons(input.tenantId, target);
-				const stepDrafts = await proposer.propose({
-					target,
-					currentPrompt: composePrompt(basePrompt, carriedAddenda),
-					failures: stepFailures,
-					priorFailedHypotheses: [...prior, ...seen],
-					...(lessons ? { lessons } : {}),
-					maxCandidates: Math.max(1, Math.ceil(this.maxCandidates / steps)),
-				});
+				const stepDrafts = (
+					await proposer.propose({
+						...(explicitTarget ? { target: explicitTarget } : {}),
+						currentPrompt: composePrompt(basePrompt, carriedAddenda),
+						failures: stepFailures,
+						priorFailedHypotheses: [...prior, ...seen],
+						...(lessons ? { lessons } : {}),
+						maxCandidates: remainingCandidates,
+					})
+				).slice(0, remainingCandidates);
 				if (stepDrafts.length === 0) break;
 
 				const stepAccepted: AcceptedEntry[] = [];
 				const failurePattern = summarizeFailurePattern(stepFailures);
+				let probedThisStep = 0;
 				for (const rawDraft of stepDrafts) {
 					const resolvedTarget = rawDraft.target ?? target;
 					const ev: EvaluableDraft = {
@@ -438,17 +518,40 @@ export class SelfImprover {
 						target: resolvedTarget,
 					};
 					const maxChars = ADDENDUM_LIMITS.byTarget[resolvedTarget] ?? ADDENDUM_LIMITS.maxChars;
+					probedThisStep += 1;
 					const res = await evaluateCandidate(ev, stepBaseline, carriedAddenda, failurePattern, maxChars);
 					if (res) stepAccepted.push(res);
 				}
+				remainingCandidates -= probedThisStep;
 
 				const stepWinner = [...stepAccepted].sort(compareAccepted)[0];
 				if (!stepWinner) break;
 
+				// Target-change carry: if this winner's target differs from the carried winners'
+				// target, its metrics came from a combined probe (carried prompt + this surface)
+				// and must not be stored as a single-target record. Properly re-probing it
+				// standalone against the original baseline would be heavy; stopping here and
+				// keeping the earlier bestOverall is the safe, acceptable behaviour.
+				if (
+					(bestOverall && stepWinner.draft.target !== bestOverall.draft.target) ||
+					(carriedWinnerTarget && stepWinner.draft.target !== carriedWinnerTarget)
+				) {
+					break;
+				}
+
 				// Carry winning refinement forward into the next sequential step
 				if (stepWinner.draft.target === "core-prompt") {
+					const combinedAddendum = [...carriedAddenda.slice(activeAddenda.length), stepWinner.draft.addendum]
+						.join("\n")
+						.trim();
+					// Cumulative lint at the merged cap (2x single cap, as approve() applies)
+					// BEFORE retaining the winner: an over-cap cumulative text keeps the
+					// previous bestOverall and stops the loop instead of being stored.
+					const cumulativeCap = (ADDENDUM_LIMITS.byTarget["core-prompt"] ?? ADDENDUM_LIMITS.maxChars) * 2;
+					const cumulativeLint = lintAddendum(combinedAddendum, cumulativeCap, { target: "core-prompt" });
+					if (!cumulativeLint.ok) break;
 					carriedAddenda = [...carriedAddenda, stepWinner.draft.addendum];
-					const combinedAddendum = carriedAddenda.slice(activeAddenda.length).join("\n").trim();
+					carriedWinnerTarget = "core-prompt";
 					// Re-evaluate cumulative refinement against the ORIGINAL baseline
 					const cumulativeVerdict = evaluateGate(stepWinner.metrics, baseline, this.options.gate);
 					if (cumulativeVerdict.decision === "accept") {
@@ -465,6 +568,7 @@ export class SelfImprover {
 							metrics: stepWinner.metrics,
 							results: stepWinner.results,
 							verdict: cumulativeVerdict,
+							failurePattern: stepWinner.failurePattern,
 						};
 					}
 					stepBaseline = stepWinner.metrics;
@@ -513,6 +617,8 @@ export class SelfImprover {
 				...(winner.draft.skillName ? { skillName: winner.draft.skillName } : {}),
 				scope: winner.draft.scope,
 				hypothesis: winner.draft.hypothesis,
+				lessonFailurePattern: winner.failurePattern,
+				baselineActiveIds: baselineActiveIdsAtRunStart,
 				addendum: winner.draft.addendum.trim(),
 				baseline: { evolve: baseline.evolve, heldOut: baseline.heldOut },
 				candidate: { evolve: winner.metrics.evolve, heldOut: winner.metrics.heldOut },
@@ -533,7 +639,7 @@ export class SelfImprover {
 		// Default: `"parallel"` mode (propose invariant + domain candidates, probe, contrastive compose survivors)
 		const lessons = lessonLedger?.getRelevantLessons(input.tenantId, target);
 		const drafts = await proposer.propose({
-			target,
+			...(explicitTarget ? { target: explicitTarget } : {}),
 			currentPrompt,
 			failures: initialFailures,
 			priorFailedHypotheses: prior,
@@ -570,8 +676,11 @@ export class SelfImprover {
 		const ranked = [...accepted].sort(compareAccepted);
 		if (ranked.length >= 2) {
 			const topTarget = ranked[0]!.draft.target;
+			// Group by full destination (target + tool/skill), not target alone: guidance for
+			// two different tools must never be merged into one tool's description.
+			const topDestination = candidateDestinationKey(ranked[0]!.draft, topTarget);
 			const sameTargetSurvivors: SurvivingCandidate[] = ranked
-				.filter((r) => r.draft.target === topTarget)
+				.filter((r) => candidateDestinationKey(r.draft, topTarget) === topDestination)
 				.slice(0, 3)
 				.map((r) => ({
 					draft: r.draft,
@@ -628,6 +737,8 @@ export class SelfImprover {
 			...(winner.draft.skillName ? { skillName: winner.draft.skillName } : {}),
 			scope: winner.draft.scope,
 			hypothesis: winner.draft.hypothesis,
+			lessonFailurePattern: winner.failurePattern,
+			baselineActiveIds: baselineActiveIdsAtRunStart,
 			addendum: winner.draft.addendum.trim(),
 			baseline: { evolve: baseline.evolve, heldOut: baseline.heldOut },
 			candidate: { evolve: winner.metrics.evolve, heldOut: winner.metrics.heldOut },
