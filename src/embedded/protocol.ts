@@ -189,6 +189,18 @@ function parseRun(raw: Record<string, unknown>): RunRequest {
 	}
 	const subagents = raw.subagents === undefined ? undefined : bool(raw.subagents, "subagents");
 	const reasoning = provider.reasoning === undefined ? false : bool(provider.reasoning, "provider.reasoning");
+	let thinkingLevelMap: CustomProviderConfig["thinkingLevelMap"];
+	if (provider.thinkingLevelMap !== undefined) {
+		if (!isRecord(provider.thinkingLevelMap)) throw new Error("provider.thinkingLevelMap must be an object");
+		const entries = Object.entries(provider.thinkingLevelMap);
+		for (const [level, effort] of entries) {
+			if (!VALID_THINKING_LEVELS.has(level) ||
+				(effort !== null && (typeof effort !== "string" || !effort.trim() || effort.length > 64))) {
+				throw new Error("provider.thinkingLevelMap contains an invalid level or effort");
+			}
+		}
+		thinkingLevelMap = Object.fromEntries(entries);
+	}
 	const tools = raw.tools === undefined ? [] : raw.tools;
 	if (!Array.isArray(tools)) throw new Error("tools must be an array");
 	if (tools.length > EMBEDDED_LIMITS.maxTools) throw new Error("too many tools");
@@ -203,7 +215,7 @@ function parseRun(raw: Record<string, unknown>): RunRequest {
 		...(instructions !== undefined ? { instructions } : {}),
 		...(maxTurns !== undefined ? { maxTurns } : {}),
 		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
-		...(modelTimeoutMs !== undefined ? { modelTimeoutMs: Math.min(Math.floor(modelTimeoutMs), 3_600_000) } : {}),
+		...(modelTimeoutMs !== undefined ? { modelTimeoutMs: Math.min(Math.max(1, Math.floor(modelTimeoutMs)), 3_600_000) } : {}),
 		...(modelMaxRetries !== undefined ? { modelMaxRetries } : {}),
 		...(subagents !== undefined ? { subagents } : {}),
 		provider: {
@@ -216,6 +228,7 @@ function parseRun(raw: Record<string, unknown>): RunRequest {
 			...(contextWindow !== undefined ? { contextWindow } : {}),
 			...(maxTokens !== undefined ? { maxTokens } : {}),
 			...(reasoning ? { reasoning: true } : {}),
+			...(thinkingLevelMap !== undefined ? { thinkingLevelMap } : {}),
 			...(temperature !== undefined ? { temperature } : {}),
 		},
 		tools: parsedTools,

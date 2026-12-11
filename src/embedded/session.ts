@@ -2,9 +2,9 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { bootstrapHarness, type BootstrapHarnessOptions, type BootstrappedHarness } from "../index.js";
 import { AgentProfileRegistry, DEFAULT_AGENT_PROFILES } from "../harness/agent-profiles.js";
-import { customProviderModelSpec, validateCustomProvider } from "../runtime/custom-provider.js";
+import { customProviderModelSpec, validateCustomProvider, validateCustomThinkingLevel } from "../runtime/custom-provider.js";
 import type { HarnessEvent } from "../contracts/harness-port.js";
-import { redactSecrets } from "../security/secret-redactor.js";
+import { redactConfiguredApiKey } from "../security/secret-redactor.js";
 import { createHostToolPack, HOST_TOOL_PACK_NAME, type HostToolBridge, type HostToolOutcome } from "./host-tools.js";
 import {
 	EMBEDDED_LIMITS,
@@ -67,12 +67,39 @@ class PendingHostCalls implements HostToolBridge {
 
 	constructor(private readonly send: (message: SidecarMessage) => void) {}
 
-	call(callId: string, name: string, args: Readonly<Record<string, unknown>>): Promise<HostToolOutcome> {
-		if (this.closedReason !== undefined) return Promise.reject(new BridgeClosedError(this.closedReason));
-		if (this.pending.has(callId)) return Promise.reject(new Error("Duplicate host tool call id."));
+	async call(
+		callId: string,
+		name: string,
+		args: Readonly<Record<string, unknown>>,
+		signal?: AbortSignal,
+	): Promise<HostToolOutcome> {
+		if (this.closedReason !== undefined) throw new BridgeClosedError(this.closedReason);
+		if (signal?.aborted) throw new BridgeClosedError("The tool was cancelled.");
+		if (this.pending.has(callId)) throw new Error("Duplicate host tool call id.");
 		return new Promise<HostToolOutcome>((resolve, reject) => {
-			this.pending.set(callId, { resolve, reject });
-			this.send({ type: "host_tool", callId, name, args });
+			const remove = () => {
+				signal?.removeEventListener("abort", onAbort);
+				this.pending.delete(callId);
+			};
+			const fail = (error: Error) => {
+				remove();
+				reject(error);
+			};
+			const onAbort = () => fail(new BridgeClosedError("The tool was cancelled."));
+			this.pending.set(callId, {
+				resolve: (outcome) => {
+					remove();
+					resolve(outcome);
+				},
+				reject: fail,
+			});
+			signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				this.send({ type: "host_tool", callId, name, args });
+			} catch (error) {
+				remove();
+				reject(error);
+			}
 		});
 	}
 
@@ -80,7 +107,6 @@ class PendingHostCalls implements HostToolBridge {
 	settle(callId: string, outcome: HostToolOutcome): boolean {
 		const entry = this.pending.get(callId);
 		if (!entry) return false;
-		this.pending.delete(callId);
 		entry.resolve(outcome);
 		return true;
 	}
@@ -88,7 +114,6 @@ class PendingHostCalls implements HostToolBridge {
 	close(reason: string): void {
 		this.closedReason ??= reason;
 		for (const entry of this.pending.values()) entry.reject(new BridgeClosedError(reason));
-		this.pending.clear();
 	}
 }
 
@@ -217,19 +242,11 @@ class EventForwarder {
 			this.toolNames.set(slot.callId, slot.toolName);
 			this.send({ type: "tool_start", callId: slot.callId, name: slot.toolName });
 		}
-		if (slot.status === "done" && this.seen.get(slot.callId) !== "ended") {
-			this.finishTool(slot.callId, slot.toolName, false, slot.output ?? "");
+		// Committed results are forwarded by entry_appended, which carries their error flag.
+		if (slot.status === "done" && slot.entryId === undefined) {
+			this.finishTool(slot.callId, slot.toolName, true, slot.output ?? "");
 		}
 	}
-}
-
-function scrubOutbound(text: string, apiKey?: string): string {
-	let cleaned = redactSecrets(text).text;
-	const trimmed = apiKey?.trim();
-	if (trimmed && trimmed.length >= 6) {
-		cleaned = cleaned.split(trimmed).join("[REDACTED:api_key]");
-	}
-	return cleaned;
 }
 
 /**
@@ -255,9 +272,7 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 		switch (message.type) {
 			case "run":
 				if (runStarted) {
-					protocolError = "A second run was sent to a single-run session.";
-					abort.abort();
-					return;
+					throw new Error("A second run was sent to a single-run session.");
 				}
 				runStarted = true;
 				resolveRun?.(message);
@@ -276,15 +291,10 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 		try {
 			for await (const line of options.lines) {
 				if (!line.trim()) continue;
-				try {
-					handle(parseHostMessage(line));
-				} catch (error) {
-					protocolError = `Invalid host message: ${error instanceof Error ? error.message : "unknown error"}`;
-					abort.abort();
-					abortHandler?.();
-					return;
-				}
+				handle(parseHostMessage(line));
 			}
+		} catch (error) {
+			protocolError = `Invalid host message: ${error instanceof Error ? error.message : "unknown error"}`;
 		} finally {
 			// The host closed the pipe (it exited, or is done with us): nothing can answer tool calls any more.
 			inputClosed = true;
@@ -298,7 +308,7 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 	const request = await runArrived;
 	if (!request) {
 		await reader;
-		if (protocolError) write({ type: "error", message: protocolError });
+		if (protocolError) write({ type: "error", message: redactConfiguredApiKey(protocolError, options.apiKey) });
 		return protocolError ? 1 : 0;
 	}
 
@@ -306,6 +316,7 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 	try {
 		validateCustomProvider({ ...request.provider, apiKey: undefined });
 		const provider = { ...request.provider, ...(options.apiKey ? { apiKey: options.apiKey } : {}) };
+		if (request.thinkingLevel !== undefined) validateCustomThinkingLevel(provider, request.thinkingLevel);
 		const providerModel = customProviderModelSpec(provider);
 		const hostPack = createHostToolPack(request.tools, bridge);
 		const artifactsDir = path.join(options.dataDir, "artifacts");
@@ -405,9 +416,9 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 
 		// An abort (or a vanished host) that arrived during startup must not spend a single model call.
 		if (abort.signal.aborted || inputClosed) {
-			write({ type: "done", status: "unanswered", answer: "", reason: "aborted" });
-			abort.abort();
 			await watcher;
+			if (protocolError) throw new Error(protocolError);
+			write({ type: "done", status: "unanswered", answer: "", reason: "aborted" });
 			return 0;
 		}
 
@@ -443,23 +454,20 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 		await watcher;
 		forwarder.flushOpenTools();
 		const usage = totalUsage(await harness.getUsage());
+		if (protocolError) throw new Error(protocolError);
 		write({ type: "usage", ...usage });
 		const cancelled = inputClosed || (settled.status === "unanswered" && settled.reason === "aborted");
-		const detail =
-			typeof settled.detail === "string" && settled.detail.trim().length > 0
-				? scrubOutbound(settled.detail, options.apiKey).slice(0, 2_000)
-				: undefined;
 		write({
 			type: "done",
 			status: settled.status === "done" && !cancelled ? "done" : "unanswered",
 			answer: settled.answerText ?? "",
 			...(settled.reason ? { reason: settled.reason } : cancelled ? { reason: "aborted" } : {}),
-			...(detail !== undefined ? { detail } : {}),
+			...(typeof settled.detail === "string" ? { detail: settled.detail } : {}),
 		});
 		return 0;
 	} catch (error) {
 		const rawMessage = protocolError ?? (error instanceof Error ? error.message : "The harness failed to start.");
-		write({ type: "error", message: scrubOutbound(rawMessage, options.apiKey) });
+		write({ type: "error", message: redactConfiguredApiKey(rawMessage, options.apiKey) });
 		return 1;
 	} finally {
 		bridge.close("The run ended.");

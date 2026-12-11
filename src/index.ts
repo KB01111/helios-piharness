@@ -951,6 +951,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		signals: [ApprovalDecisionSignal, ToolGateApprovalSignal],
 		now,
 		...(options.exposeFailureDetail ? { exposeFailureDetail: true } : {}),
+		...(options.customProvider?.apiKey ? { providerApiKey: options.customProvider.apiKey } : {}),
 		onClose: () => {
 			appDb.close();
 		},

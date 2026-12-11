@@ -4,6 +4,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { registerCustomProvider } from "../src/runtime/custom-provider.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { lfLines } from "../src/embedded/framing.js";
 import { parseHostMessage, type RunRequest, type SidecarMessage } from "../src/embedded/protocol.js";
@@ -123,7 +125,7 @@ interface Harnessed {
 }
 
 /** Drives `runEmbeddedSession` with an in-memory pipe, like the real sidecar's stdin/stdout. */
-function startSession(options: { apiKey?: string; dataDir: string }): Harnessed {
+function startSession(options: { apiKey?: string; dataDir: string; framed?: boolean }): Harnessed {
 	const queue: string[] = [];
 	let wake: (() => void) | undefined;
 	let closed = false;
@@ -141,7 +143,7 @@ function startSession(options: { apiKey?: string; dataDir: string }): Harnessed 
 	const sent: SidecarMessage[] = [];
 	const waiters: Array<{ type: string; resolve: (message: SidecarMessage) => void }> = [];
 	const exit = runEmbeddedSession({
-		lines: lines(),
+		lines: options.framed ? lfLines(lines(), 4096) : lines(),
 		write: (message) => {
 			sent.push(message);
 			for (const waiter of [...waiters]) {
@@ -159,7 +161,7 @@ function startSession(options: { apiKey?: string; dataDir: string }): Harnessed 
 		sent,
 		exit,
 		push(line) {
-			queue.push(line);
+			queue.push(options.framed ? `${line}\n` : line);
 			wake?.();
 		},
 		close() {
@@ -290,7 +292,7 @@ describe("embedded sidecar session", () => {
 	});
 
 	it("routes a tool call to the host, feeds the host's result to the model, and offers the host's JSON schema", async () => {
-		fake.reply(() => toolCallChunks("read_file", { path: "a.txt" }));
+		fake.reply(() => toolCallChunks("read_file", { path: "a.txt" }, "call_" + "x".repeat(250)));
 		fake.reply((body) => {
 			const messages = body.messages as Array<{ role: string; content?: unknown }>;
 			const toolMessage = messages.find((m) => m.role === "tool");
@@ -301,6 +303,7 @@ describe("embedded sidecar session", () => {
 
 		const request = await session.waitFor("host_tool");
 		expect(request).toMatchObject({ name: "read_file", args: { path: "a.txt" } });
+		expect(request.callId.length).toBeLessThanOrEqual(200);
 		session.push(JSON.stringify({ type: "tool_result", callId: request.callId, isError: false, content: "hello world" }));
 
 		const done = await session.waitFor("done");
@@ -313,6 +316,44 @@ describe("embedded sidecar session", () => {
 		expect(offered?.function.parameters).toMatchObject({ required: ["path"], additionalProperties: false });
 		// The host tool is announced exactly once; the harness's own bookkeeping tools are not host tools.
 		expect(session.sent.filter((m) => m.type === "host_tool")).toHaveLength(1);
+	});
+
+	it("routes identical provider call ids from concurrent child conversations independently", async () => {
+		fake.reply(() => toolCallChunks("subagent_parallel", { tasks: [
+			{ label: "first", profile: "researcher", task: "Read the first file" },
+			{ label: "second", profile: "researcher", task: "Read the second file" },
+		] }));
+		fake.reply(() => toolCallChunks("read_file", { path: "a.txt" }, "same_provider_id"));
+		fake.reply(() => toolCallChunks("read_file", { path: "b.txt" }, "same_provider_id"));
+		const answerFromTool = (body: Record<string, unknown>) => {
+			const tool = (body.messages as Array<{ role: string; content?: unknown }>).find((m) => m.role === "tool");
+			return textChunks(String(tool?.content));
+		};
+		fake.reply(answerFromTool);
+		fake.reply(answerFromTool);
+		fake.reply(answerFromTool);
+		const session = startSession({ dataDir });
+		session.push(runLine(baseUrl));
+
+		await session.waitFor("host_tool");
+		const pending = () => session.sent.filter((m) => m.type === "host_tool");
+		try {
+			await vi.waitFor(() => expect(pending()).toHaveLength(2), { timeout: 5000 });
+			const calls = pending();
+			expect(new Set(calls.map((call) => call.callId)).size).toBe(2);
+			for (const call of calls) {
+				session.push(JSON.stringify({
+					type: "tool_result", callId: call.callId, isError: false, content: `Host read ${call.args.path}`,
+				}));
+			}
+			const done = await session.waitFor("done");
+			expect(done.answer).toContain("Host read a.txt");
+			expect(done.answer).toContain("Host read b.txt");
+			expect(await session.exit).toBe(0);
+		} finally {
+			session.close();
+			await session.exit;
+		}
 	});
 
 	it("passes a host error result to the model instead of failing the run", async () => {
@@ -364,12 +405,82 @@ describe("embedded sidecar session", () => {
 		expect([0, 1]).toContain(code);
 	});
 
-	it("rejects an invalid host message and a second run", async () => {
+	it("rejects an invalid host message", async () => {
 		const bad = startSession({ dataDir });
 		bad.push("{not json");
 		const error = await bad.waitFor("error");
 		expect(error.message).toMatch(/Invalid host message/);
 		expect(await bad.exit).toBe(1);
+	});
+
+	it.each([false, true])("rejects a second run (tool pending: %s)", async (toolPending) => {
+		fake.reply(() => toolCallChunks("read_file", { path: "a.txt" }));
+		const session = startSession({ dataDir });
+		session.push(runLine(baseUrl));
+		if (toolPending) await session.waitFor("host_tool");
+		session.push(runLine(baseUrl));
+
+		expect(await session.exit).toBe(1);
+		expect(session.sent.at(-1)).toMatchObject({ type: "error", message: expect.stringContaining("second run") });
+		expect(session.sent.some((m) => m.type === "done")).toBe(false);
+	});
+
+	it.each([false, true])("reports a framing failure (tool pending: %s)", async (toolPending) => {
+		fake.reply(() => toolCallChunks("read_file", { path: "a.txt" }));
+		const session = startSession({ dataDir, framed: true });
+		if (toolPending) {
+			session.push(runLine(baseUrl));
+			await session.waitFor("host_tool");
+		}
+		session.push("x".repeat(4097));
+
+		expect(await session.exit).toBe(1);
+		expect(session.sent.at(-1)).toMatchObject({ type: "error", message: expect.stringContaining("size limit") });
+		expect(session.sent.some((m) => m.type === "done")).toBe(false);
+	});
+
+	it.each([undefined, "configured-key"])("sends xhigh to the selected Responses endpoint (key: %s)", async (apiKey) => {
+		const item = { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "Hi" }] };
+		fake.reply(() => [
+			{ type: "response.output_item.done", output_index: 0, item },
+			{ type: "response.completed", response: { id: "resp_1", status: "completed", output: [item] } },
+		]);
+		const session = startSession({ apiKey, dataDir });
+		session.push(runLine(baseUrl, {
+			tools: [], thinkingLevel: "xhigh", modelMaxRetries: 0,
+			provider: { id: "helios", baseUrl, api: "openai-responses", modelId: "gpt-5.2", reasoning: true },
+		}));
+
+		expect(await session.waitFor("done")).toMatchObject({ status: "done", answer: "Hi" });
+		expect(await session.exit).toBe(0);
+		expect(fake.requests[0]?.headers.authorization).toBe(apiKey ? `Bearer ${apiKey}` : undefined);
+		expect(fake.requests[0]?.body.reasoning).toMatchObject({ effort: "xhigh" });
+	});
+
+	it("sends a configured max mapping on a compatible Chat Completions endpoint", async () => {
+		fake.reply(() => textChunks("Hi"));
+		const session = startSession({ dataDir });
+		session.push(runLine(baseUrl, {
+			tools: [], thinkingLevel: "max",
+			provider: { id: "helios", baseUrl, api: "openai-completions", modelId: "fake-model", reasoning: true,
+				thinkingLevelMap: { max: "maximum" } },
+		}));
+
+		expect(await session.waitFor("done")).toMatchObject({ status: "done", answer: "Hi" });
+		expect(await session.exit).toBe(0);
+		expect(fake.requests[0]?.body.reasoning_effort).toBe("maximum");
+	});
+
+	it("rejects an unsupported thinking level before sending a model request", async () => {
+		const session = startSession({ dataDir });
+		session.push(runLine(baseUrl, {
+			thinkingLevel: "max",
+			provider: { id: "helios", baseUrl, api: "openai-responses", modelId: "gpt-5.2", reasoning: true },
+		}));
+
+		expect(await session.exit).toBe(1);
+		expect(session.sent.at(-1)).toMatchObject({ type: "error", message: expect.stringContaining('thinkingLevel "max"') });
+		expect(fake.requests).toHaveLength(0);
 	});
 
 	it("refuses host tools that shadow built-in harness tools", async () => {
@@ -387,6 +498,11 @@ describe("embedded sidecar session", () => {
 
 describe("host protocol parsing", () => {
 	const provider = { id: "helios", api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1", modelId: "m" };
+
+	it("normalizes positive timeouts within the supported bounds", () => {
+		expect(parseHostMessage(runLine(provider.baseUrl, { modelTimeoutMs: 0.2 }))).toMatchObject({ modelTimeoutMs: 1 });
+		expect(parseHostMessage(runLine(provider.baseUrl, { modelTimeoutMs: 4_000_000 }))).toMatchObject({ modelTimeoutMs: 3_600_000 });
+	});
 
 	it("rejects an API key on the wire", () => {
 		const line = JSON.stringify({ type: "run", runId: "r", message: "hi", provider: { ...provider, apiKey: "sk-x" } });
@@ -585,6 +701,15 @@ describe("sidecar process", () => {
 });
 
 describe("custom provider endpoints", () => {
+	it("keeps positive fractional model limits usable and preserves invalid-value fallbacks", () => {
+		const models = createModels();
+		const config = { id: "local", modelId: "m", api: "openai-completions", baseUrl: "http://localhost/v1" } as const;
+		registerCustomProvider(models, { ...config, maxTokens: 0.25, contextWindow: 0.5 });
+		expect(models.getModel("local", "m")).toMatchObject({ maxTokens: 1, contextWindow: 1 });
+		registerCustomProvider(models, { ...config, maxTokens: 0, contextWindow: -1 });
+		expect(models.getModel("local", "m")).toMatchObject({ maxTokens: 16_384, contextWindow: 128_000 });
+	});
+
 	it("keeps OpenAI-style roots and strips the /v1 the Anthropic SDK appends itself", async () => {
 		const { normalizeBaseUrl } = await import("../src/runtime/custom-provider.js");
 		expect(normalizeBaseUrl("openai-completions", "http://127.0.0.1:8321/v1/")).toBe("http://127.0.0.1:8321/v1");
@@ -670,23 +795,29 @@ describe("custom provider endpoints", () => {
 		}
 	});
 
-	it("surfaces redacted provider error details instead of collapsing them to a generic error", async () => {
-		const { createServer } = await import("node:http");
+	it.each(["!~@#", "!~@#".repeat(100)])("redacts provider details before logging and truncation (%#. key)", async (apiKey) => {
 		const server = createServer((_req, res) => {
 			res.writeHead(401, { "content-type": "application/json" });
-			res.end(JSON.stringify({ error: { message: "Incorrect API key provided: sk-secret1234567890" } }));
+			res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${".".repeat(1350)}${apiKey}${".".repeat(500)}` } }));
 		});
 		const baseUrl = `http://127.0.0.1:${await listenLoopback(server)}/v1`;
 		const dataDir = mkdtempSync(path.join(os.tmpdir(), "helios-err-"));
+		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 		try {
-			const session = startSession({ apiKey: "sk-secret1234567890", dataDir });
+			const session = startSession({ apiKey, dataDir });
 			session.push(runLine(baseUrl, { tools: [], modelMaxRetries: 0 }));
 			const done = await session.waitFor("done");
-			await session.exit;
+			expect(await session.exit).toBe(0);
 			expect(done).toMatchObject({ status: "unanswered" });
-			expect(done.type === "done" && done.detail).toContain("Incorrect API key");
-			expect(done.type === "done" && done.detail).not.toContain("sk-secret1234567890");
+			expect(done.detail).toContain("Incorrect API key");
+			expect(done.detail).toContain("[REDACTED:api_key]");
+			expect(done.detail).not.toContain("!~@#");
+			expect(done.detail).toHaveLength(1500);
+			const warning = stderr.mock.calls.map(([chunk]) => String(chunk)).find((line) => line.includes("submission_unanswered"));
+			expect(warning).toContain("[REDACTED:api_key]");
+			expect(warning).not.toContain("!~@#");
 		} finally {
+			stderr.mockRestore();
 			server.closeAllConnections();
 			await new Promise<void>((resolve) => server.close(() => resolve()));
 			rmSync(dataDir, { recursive: true, force: true });

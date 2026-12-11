@@ -1,8 +1,11 @@
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
-import { createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
-import type { ModelSpec } from "../contracts/harness-port.js";
+import { createProvider, getSupportedThinkingLevels, type MutableModels } from "@earendil-works/pi-ai/models";
+import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
+import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
+import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import type { ModelSpec, ThinkingLevelSetting } from "../contracts/harness-port.js";
 
 /**
  * A single model served by one endpoint the embedding application already chose and authenticated
@@ -25,6 +28,9 @@ export interface CustomProviderConfig {
 	readonly contextWindow?: number;
 	readonly maxTokens?: number;
 	readonly reasoning?: boolean;
+	/** Overrides the catalog for compatible endpoints. A null value marks an unsupported level.
+	 * Anthropic endpoints with explicit effort strings use adaptive thinking. */
+	readonly thinkingLevelMap?: Partial<Record<ThinkingLevelSetting, string | null>>;
 	readonly temperature?: number;
 }
 
@@ -33,7 +39,7 @@ const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 16_384;
 
 function positiveInt(value: number | undefined, fallback: number): number {
-	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.max(1, Math.floor(value)) : fallback;
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -80,6 +86,42 @@ export function customProviderModelSpec(config: CustomProviderConfig): ModelSpec
 	return { provider: config.id, modelId: config.modelId };
 }
 
+function customModel(config: CustomProviderConfig, baseUrl: string): Model<Api> {
+	const catalog: Readonly<Record<string, Model<Api>>> =
+		config.api === "anthropic-messages" ? ANTHROPIC_MODELS : OPENAI_MODELS;
+	const known = Object.hasOwn(catalog, config.modelId) ? catalog[config.modelId] : undefined;
+	const matching = known?.api === config.api ? known : undefined;
+	const thinkingLevelMap: ThinkingLevelMap | undefined = config.thinkingLevelMap ?? matching?.thinkingLevelMap;
+	const adaptive = config.api === "anthropic-messages" && (
+		(matching?.compat as Model<"anthropic-messages">["compat"])?.forceAdaptiveThinking === true ||
+		Object.entries(config.thinkingLevelMap ?? {}).some(([level, effort]) => level !== "off" && typeof effort === "string")
+	);
+	return {
+		id: config.modelId,
+		name: config.modelName ?? config.modelId,
+		api: config.api,
+		provider: config.id,
+		baseUrl,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: positiveInt(config.contextWindow, DEFAULT_CONTEXT_WINDOW),
+		maxTokens: positiveInt(config.maxTokens, DEFAULT_MAX_TOKENS),
+		reasoning: config.reasoning ?? false,
+		...(thinkingLevelMap === undefined ? {} : { thinkingLevelMap }),
+		...(adaptive ? { compat: { forceAdaptiveThinking: true } } : {}),
+	};
+}
+
+function assertThinkingLevel(model: Model<Api>, level: ThinkingLevelSetting): void {
+	if (!getSupportedThinkingLevels(model).includes(level)) {
+		throw new Error(`The selected model does not support thinkingLevel "${level}".`);
+	}
+}
+
+export function validateCustomThinkingLevel(config: CustomProviderConfig, level: ThinkingLevelSetting): void {
+	assertThinkingLevel(customModel(config, config.baseUrl), level);
+}
+
 /** Registers the provider and its single model on `models`. */
 export function registerCustomProvider(models: MutableModels, config: CustomProviderConfig): void {
 	validateCustomProvider(config);
@@ -91,7 +133,7 @@ export function registerCustomProvider(models: MutableModels, config: CustomProv
 				? openAIResponsesApi()
 				: openAICompletionsApi();
 	const configuredKey = config.apiKey?.trim() || undefined;
-	const keyless = configuredKey === undefined && config.api === "openai-completions";
+	const keyless = configuredKey === undefined && (config.api === "openai-completions" || config.api === "openai-responses");
 	// Pi's OpenAI transport requires an SDK key. The fetch adapter removes the header for a
 	// keyless compatible server before any request is sent.
 	const apiKey = keyless ? "helios-no-credential" : configuredKey;
@@ -115,10 +157,14 @@ export function registerCustomProvider(models: MutableModels, config: CustomProv
 			(baseStreams.stream as (m: never, c: never, o?: Record<string, unknown>) => unknown)(
 				model, context, requestOptions(options),
 			) as never,
-		streamSimple: (model: never, context: never, options?: Record<string, unknown>) =>
-			(baseStreams.streamSimple as (m: never, c: never, o?: Record<string, unknown>) => unknown)(
+		streamSimple: (model: never, context: never, options?: Record<string, unknown>) => {
+			if (typeof options?.reasoning === "string") {
+				assertThinkingLevel(model, options.reasoning as ThinkingLevelSetting);
+			}
+			return (baseStreams.streamSimple as (m: never, c: never, o?: Record<string, unknown>) => unknown)(
 				model, context, requestOptions(options),
-			) as never,
+			) as never;
+		},
 	};
 	models.setProvider(
 		createProvider({
@@ -131,20 +177,7 @@ export function registerCustomProvider(models: MutableModels, config: CustomProv
 					resolve: async () => ({ auth: { ...(apiKey ? { apiKey } : {}), baseUrl } }),
 				},
 			},
-			models: [
-				{
-					id: config.modelId,
-					name: config.modelName ?? config.modelId,
-					api: config.api,
-					provider: config.id,
-					baseUrl,
-					input: ["text"],
-					reasoning: config.reasoning ?? false,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: positiveInt(config.contextWindow, DEFAULT_CONTEXT_WINDOW),
-					maxTokens: positiveInt(config.maxTokens, DEFAULT_MAX_TOKENS),
-				},
-			],
+			models: [customModel(config, baseUrl)],
 			api: streams,
 		}),
 	);

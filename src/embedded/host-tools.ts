@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ToolPackDefinition } from "../harness/registry.js";
 import { createTenantScopedTool, defineToolPack } from "../tools/tool-pack.js";
 import { EMBEDDED_LIMITS, type HostToolSpec } from "./protocol.js";
@@ -12,7 +13,7 @@ export interface HostToolOutcome {
 /** How the harness reaches tools that only the embedding host may execute. */
 export interface HostToolBridge {
 	/** Resolves with the host's result, or rejects when the run is aborted or the host goes away. */
-	call(callId: string, name: string, args: Readonly<Record<string, unknown>>): Promise<HostToolOutcome>;
+	call(callId: string, name: string, args: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<HostToolOutcome>;
 }
 
 /**
@@ -69,8 +70,12 @@ export function createHostToolPack(specs: readonly HostToolSpec[], bridge: HostT
 			// A host side effect must never be silently repeated by a replay: the host owns idempotency.
 			replay: "unsafe",
 			executionMode: "sequential",
-			async execute(args, _tenant, api) {
-				const outcome = await bridge.call(api.callId, spec.name, (args ?? {}) as Record<string, unknown>);
+			async execute(args, _tenant, api, context) {
+				// Host ids are opaque and bounded even when the provider uses a long id.
+				const callId = createHash("sha256")
+					.update(JSON.stringify([String(api.conversationId), api.callId]))
+					.digest("hex");
+				const outcome = await bridge.call(callId, spec.name, (args ?? {}) as Record<string, unknown>, context.abortSignal);
 				const text =
 					outcome.content.length > EMBEDDED_LIMITS.maxToolResultChars
 						? `${outcome.content.slice(0, EMBEDDED_LIMITS.maxToolResultChars)}\n[truncated]`
