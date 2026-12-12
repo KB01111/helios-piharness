@@ -29,7 +29,7 @@ persistence, provider selection, credentials and exact tool approvals. The sidec
 requests to the host and uses the host's recorded result. It offers bounded researcher and reviewer
 subagents while standalone tool packs and detached subagents stay outside the desktop session.
 
-Run `npm run build` followed by `npm test -- tests/embedded-session.test.ts` to exercise streaming,
+Run `npm test -- tests/embedded-session.test.ts` to build the sidecar and exercise streaming,
 host tool results, cancellation and the compiled sidecar under restricted Node permissions. Provider
 tests use a loopback fixture.
 

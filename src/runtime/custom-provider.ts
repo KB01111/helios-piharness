@@ -91,7 +91,10 @@ function customModel(config: CustomProviderConfig, baseUrl: string): Model<Api> 
 		config.api === "anthropic-messages" ? ANTHROPIC_MODELS : OPENAI_MODELS;
 	const known = Object.hasOwn(catalog, config.modelId) ? catalog[config.modelId] : undefined;
 	const matching = known?.api === config.api ? known : undefined;
-	const thinkingLevelMap: ThinkingLevelMap | undefined = config.thinkingLevelMap ?? matching?.thinkingLevelMap;
+	const catalogThinkingLevels = matching?.thinkingLevelMap;
+	const thinkingLevelMap: ThinkingLevelMap | undefined = config.thinkingLevelMap === undefined
+		? catalogThinkingLevels
+		: { ...catalogThinkingLevels, ...config.thinkingLevelMap };
 	const adaptive = config.api === "anthropic-messages" && (
 		(matching?.compat as Model<"anthropic-messages">["compat"])?.forceAdaptiveThinking === true ||
 		Object.entries(config.thinkingLevelMap ?? {}).some(([level, effort]) => level !== "off" && typeof effort === "string")

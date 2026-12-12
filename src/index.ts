@@ -732,7 +732,14 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 	});
 
 	if (options.mockMainHandler) catalog.testModel.setDefaultMainHandler(options.mockMainHandler);
-	if (options.customProvider) registerCustomProvider(catalog.models, options.customProvider);
+	if (options.customProvider) {
+		try {
+			registerCustomProvider(catalog.models, options.customProvider);
+		} catch (error) {
+			appDb.close();
+			throw error;
+		}
+	}
 
 	const memory =
 		options.capabilities?.memory ??

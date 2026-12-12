@@ -130,6 +130,13 @@ function totalUsage(usage: Awaited<ReturnType<BootstrappedHarness["harness"]["ge
 	return { input, output };
 }
 
+interface ToolNotice {
+	readonly id: string;
+	readonly name: string;
+	ended: boolean;
+	taskId?: string;
+}
+
 /**
  * Translates harness watch events into sidecar messages. Host tools are skipped: the host already knows them.
  *
@@ -138,8 +145,8 @@ function totalUsage(usage: Awaited<ReturnType<BootstrappedHarness["harness"]["ge
  * state (the harness may then report the message only once it is committed).
  */
 export class EventForwarder {
-	private readonly seen = new Map<string, "started" | "ended">();
-	private readonly toolNames = new Map<string, string>();
+	private readonly tools = new Map<string, ToolNotice>();
+	private toolSequence = 0;
 	private readonly seenEntries = new Set<string>();
 	/** Text already forwarded for the assistant message currently being streamed. */
 	private streamed = "";
@@ -169,17 +176,20 @@ export class EventForwarder {
 		if (delta) this.send({ type: "text", delta });
 	}
 
-	private finishTool(callId: string, name: string, isError: boolean, output: string): void {
-		if (this.seen.get(callId) === "ended") return;
-		if (this.seen.get(callId) === undefined) {
-			this.send({ type: "tool_start", callId, name });
-		}
-		this.seen.set(callId, "ended");
-		this.toolNames.set(callId, name);
+	private startTool(providerCallId: string, name: string): ToolNotice {
+		// Providers can reuse their call IDs across turns. The host tracks this invocation's ID.
+		const tool: ToolNotice = { id: `sidecar-tool-${++this.toolSequence}`, name, ended: false };
+		this.tools.set(providerCallId, tool);
+		this.send({ type: "tool_start", callId: tool.id, name });
+		return tool;
+	}
+
+	private finishTool(tool: ToolNotice, isError: boolean, output: string): void {
+		tool.ended = true;
 		this.send({
 			type: "tool_end",
-			callId,
-			name,
+			callId: tool.id,
+			name: tool.name,
 			isError,
 			output: output.slice(0, EMBEDDED_LIMITS.maxToolResultChars),
 		});
@@ -187,10 +197,8 @@ export class EventForwarder {
 
 	/** Closes any built-in tool calls that started but never reached a terminal state before run end. */
 	flushOpenTools(reason = "The tool did not finish before the run ended."): void {
-		for (const [callId, state] of this.seen.entries()) {
-			if (state === "started") {
-				this.finishTool(callId, this.toolNames.get(callId) ?? "tool", true, reason);
-			}
+		for (const tool of this.tools.values()) {
+			if (!tool.ended) this.finishTool(tool, true, reason);
 		}
 	}
 
@@ -217,6 +225,7 @@ export class EventForwarder {
 			return;
 		}
 		if (event.type === "entry_appended") {
+			if (this.seenEntries.has(event.entry.id)) return;
 			this.seenEntries.add(event.entry.id);
 			if (event.entry.role === "assistant") {
 				const text = event.entry.text ?? "";
@@ -230,12 +239,9 @@ export class EventForwarder {
 				event.entry.toolName &&
 				!this.hostTools.has(event.entry.toolName)
 			) {
-				this.finishTool(
-					event.entry.toolCallId,
-					event.entry.toolName,
-					event.entry.isError === true,
-					event.entry.text ?? "",
-				);
+				const previous = this.tools.get(event.entry.toolCallId);
+				const tool = previous && !previous.ended ? previous : this.startTool(event.entry.toolCallId, event.entry.toolName);
+				this.finishTool(tool, event.entry.isError === true, event.entry.text ?? "");
 			}
 			this.onUpdate?.();
 			return;
@@ -243,15 +249,14 @@ export class EventForwarder {
 		if (event.type !== "tool_update") return;
 		const slot = event.slot;
 		if (this.hostTools.has(slot.toolName)) return;
-		const state = this.seen.get(slot.callId);
-		if (state === undefined) {
-			this.seen.set(slot.callId, "started");
-			this.toolNames.set(slot.callId, slot.toolName);
-			this.send({ type: "tool_start", callId: slot.callId, name: slot.toolName });
-		}
+		if (slot.entryId !== undefined && this.seenEntries.has(slot.entryId)) return;
+		const previous = this.tools.get(slot.callId);
+		if (previous?.ended && slot.taskId === previous.taskId && (slot.taskId !== undefined || slot.status === "done")) return;
+		const tool = previous && !previous.ended ? previous : this.startTool(slot.callId, slot.toolName);
+		if (slot.taskId !== undefined) tool.taskId = slot.taskId;
 		// Committed results are forwarded by entry_appended, which carries their error flag.
 		if (slot.status === "done" && slot.entryId === undefined) {
-			this.finishTool(slot.callId, slot.toolName, true, slot.output ?? "");
+			this.finishTool(tool, true, slot.output ?? "");
 		}
 	}
 }
@@ -358,6 +363,8 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 			config: {
 				mainModel: providerModel,
 				fastModel: providerModel,
+				advisorModel: undefined,
+				subagentReadOnlyModel: undefined,
 				useMockModels: false,
 				piDbPath: ":memory:",
 				appDbPath: ":memory:",

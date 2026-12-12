@@ -1,4 +1,5 @@
 import { randomInt } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -8,7 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { registerCustomProvider } from "../src/runtime/custom-provider.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ThinkingLevelSetting } from "../src/index.js";
+import { AppDatabase, bootstrapHarness, type ThinkingLevelSetting } from "../src/index.js";
 import { createHostToolPack, type HostToolBridge, type HostToolOutcome } from "../src/embedded/host-tools.js";
 import { lfLines } from "../src/embedded/framing.js";
 import { parseHostMessage, type RunRequest, type SidecarMessage } from "../src/embedded/protocol.js";
@@ -442,7 +443,11 @@ describe("embedded sidecar session", () => {
 		expect(session.sent.some((m) => m.type === "done")).toBe(false);
 	});
 
-	it.each([undefined, "configured-key"])("sends xhigh to the selected Responses endpoint (key: %s)", async (apiKey) => {
+	it.each([
+		{ apiKey: undefined, thinkingLevelMap: undefined },
+		{ apiKey: "configured-key", thinkingLevelMap: undefined },
+		{ apiKey: undefined, thinkingLevelMap: { low: "low" } },
+	])("sends xhigh to the selected Responses endpoint (key: $apiKey, overrides: $thinkingLevelMap)", async ({ apiKey, thinkingLevelMap }) => {
 		const item = { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "Hi" }] };
 		fake.reply(() => [
 			{ type: "response.output_item.done", output_index: 0, item },
@@ -451,7 +456,8 @@ describe("embedded sidecar session", () => {
 		const session = startSession({ apiKey, dataDir });
 		session.push(runLine(baseUrl, {
 			tools: [], thinkingLevel: "xhigh", modelMaxRetries: 0,
-			provider: { id: "helios", baseUrl, api: "openai-responses", modelId: "gpt-5.2", reasoning: true },
+			provider: { id: "helios", baseUrl, api: "openai-responses", modelId: "gpt-5.2", reasoning: true,
+				...(thinkingLevelMap ? { thinkingLevelMap } : {}) },
 		}));
 
 		expect(await session.waitFor("done")).toMatchObject({ status: "done", answer: "Hi" });
@@ -474,15 +480,19 @@ describe("embedded sidecar session", () => {
 		expect(fake.requests[0]?.body.reasoning_effort).toBe("maximum");
 	});
 
-	it("rejects an unsupported thinking level before sending a model request", async () => {
+	it.each([
+		{ thinkingLevel: "max" as const, thinkingLevelMap: undefined },
+		{ thinkingLevel: "xhigh" as const, thinkingLevelMap: { xhigh: null } },
+	])("rejects unsupported $thinkingLevel before sending a model request", async ({ thinkingLevel, thinkingLevelMap }) => {
 		const session = startSession({ dataDir });
 		session.push(runLine(baseUrl, {
-			thinkingLevel: "max",
-			provider: { id: "helios", baseUrl, api: "openai-responses", modelId: "gpt-5.2", reasoning: true },
+			thinkingLevel,
+			provider: { id: "helios", baseUrl, api: "openai-responses", modelId: "gpt-5.2", reasoning: true,
+				...(thinkingLevelMap ? { thinkingLevelMap } : {}) },
 		}));
 
 		expect(await session.exit).toBe(1);
-		expect(session.sent.at(-1)).toMatchObject({ type: "error", message: expect.stringContaining('thinkingLevel "max"') });
+		expect(session.sent.at(-1)).toMatchObject({ type: "error", message: expect.stringContaining(`thinkingLevel "${thinkingLevel}"`) });
 		expect(fake.requests).toHaveLength(0);
 	});
 
@@ -497,10 +507,50 @@ describe("embedded sidecar session", () => {
 		expect(error.message).toMatch(/conflicts with a built-in/);
 		expect(await session.exit).toBe(1);
 	});
+
+	it("still uses the selected provider when standalone advisor settings are inherited", async () => {
+		vi.stubEnv("ADVISOR_MODEL", "openai:gpt-4o-mini");
+		try {
+			fake.reply(() => toolCallChunks("advisor_consult", { question: "Can we proceed?" }));
+			fake.reply(() => textChunks('{"recommendation":"proceed","summary":"Use the owned test data."}'));
+			fake.reply(() => textChunks("Advice received"));
+			const session = startSession({ dataDir });
+			session.push(runLine(baseUrl, { tools: [], modelMaxRetries: 0 }));
+			expect(await session.exit).toBe(0);
+			expect(session.sent.at(-1)).toMatchObject({ type: "done", status: "done", answer: "Advice received" });
+			expect(fake.requests).toHaveLength(3);
+			expect(session.sent.find((event) => event.type === "tool_end" && event.name === "advisor_consult"))
+				.toMatchObject({ isError: false, output: expect.stringContaining("Use the owned test data.") });
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("reports successive built-in tool invocations with the same provider call id", async () => {
+		fake.reply(() => toolCallChunks("plan_view", {}));
+		fake.reply(() => toolCallChunks("plan_view", {}));
+		fake.reply(() => textChunks("Plan checked"));
+		const session = startSession({ dataDir });
+		session.push(runLine(baseUrl, { tools: [], modelMaxRetries: 0 }));
+		expect(await session.exit).toBe(0);
+		expect(session.sent.at(-1)).toMatchObject({ type: "done", status: "done", answer: "Plan checked" });
+		const starts = session.sent.flatMap((event) => event.type === "tool_start" && event.name === "plan_view" ? [event.callId] : []);
+		const ends = session.sent.flatMap((event) => event.type === "tool_end" && event.name === "plan_view" ? [event.callId] : []);
+		expect(starts).toHaveLength(2);
+		expect(new Set(starts).size).toBe(2);
+		expect(ends).toEqual(starts);
+	});
 });
 
 describe("host protocol parsing", () => {
 	const provider = { id: "helios", api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1", modelId: "m" };
+
+	it("requires reply content and accepts an explicitly empty result", () => {
+		const reply = { type: "tool_result", callId: "id", isError: false };
+		expect(() => parseHostMessage(JSON.stringify(reply))).toThrow(/content/);
+		expect(() => parseHostMessage(JSON.stringify({ ...reply, content: null }))).toThrow(/content/);
+		expect(parseHostMessage(JSON.stringify({ ...reply, content: "" }))).toEqual({ ...reply, content: "" });
+	});
 
 	it("normalizes positive timeouts within the supported bounds", () => {
 		expect(parseHostMessage(runLine(provider.baseUrl, { modelTimeoutMs: 0.2 }))).toMatchObject({ modelTimeoutMs: 1 });
@@ -583,6 +633,8 @@ describe("lfLines", () => {
 });
 
 describe("sidecar process", () => {
+	const timeout = 30_000;
+
 	it("speaks the protocol over real stdio, takes the key from the environment and removes it", async () => {
 		const { spawn } = await import("node:child_process");
 		const fake = new FakeOpenAi();
@@ -600,15 +652,18 @@ describe("sidecar process", () => {
 					HELIOS_HARNESS_API_KEY: "sk-process-secret",
 				},
 				stdio: ["pipe", "pipe", "pipe"],
+				timeout,
+				killSignal: "SIGKILL",
 			});
+			const closed = once(child, "close");
 			let stdout = "";
 			let stderr = "";
 			child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
 			child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
 			child.stdin.write(`${runLine(baseUrl, { tools: [] })}\n`);
-			const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+			const [code, signal] = await closed;
 
-			expect(code).toBe(0);
+			expect(code, `signal: ${signal}; stderr: ${stderr}`).toBe(0);
 			// Every stdout line is a protocol message: nothing else may leak into the channel.
 			const messages = stdout
 				.split("\n")
@@ -665,8 +720,11 @@ describe("sidecar process", () => {
 					cwd: dataDir,
 					env,
 					stdio: ["pipe", "pipe", "pipe"],
+					timeout,
+					killSignal: "SIGKILL",
 				},
 			);
+			const closed = once(child, "close");
 			let stdout = "";
 			let stderr = "";
 			const messages: SidecarMessage[] = [];
@@ -688,9 +746,9 @@ describe("sidecar process", () => {
 				}
 			});
 			child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
-			const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+			const [code, signal] = await closed;
 
-			expect(code, `stderr: ${stderr}`).toBe(0);
+			expect(code, `signal: ${signal}; stderr: ${stderr}`).toBe(0);
 			expect(messages[0]).toEqual({ type: "ready", protocol: 1 });
 			expect(messages.filter((message) => message.type === "host_tool")).toHaveLength(1);
 			expect(messages.at(-1)).toMatchObject({ type: "done", status: "done", answer: "confined sidecar ok" });
@@ -704,6 +762,20 @@ describe("sidecar process", () => {
 });
 
 describe("custom provider endpoints", () => {
+	it("closes the application database when a custom provider collides with a built-in provider", async () => {
+		const close = vi.spyOn(AppDatabase.prototype, "close");
+		try {
+			await expect(bootstrapHarness({
+				config: { appDbPath: ":memory:" },
+				registerRealProviders: true,
+				customProvider: { id: "anthropic", modelId: "m", api: "anthropic-messages", baseUrl: "https://example.com" },
+			})).rejects.toThrow(/already registered/);
+			expect(close).toHaveBeenCalledOnce();
+		} finally {
+			close.mockRestore();
+		}
+	});
+
 	it("keeps positive fractional model limits usable and preserves invalid-value fallbacks", () => {
 		const models = createModels();
 		const config = { id: "local", modelId: "m", api: "openai-completions", baseUrl: "http://localhost/v1" } as const;

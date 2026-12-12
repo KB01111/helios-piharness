@@ -252,7 +252,7 @@ export function parseHostMessage(line: string): HostMessage {
 				type: "tool_result",
 				callId: str(raw.callId, "callId", 200),
 				isError: bool(raw.isError, "isError"),
-				content: str(raw.content ?? "", "content", EMBEDDED_LIMITS.maxToolResultChars),
+				content: str(raw.content, "content", EMBEDDED_LIMITS.maxToolResultChars),
 			};
 		case "abort":
 			return { type: "abort" };
