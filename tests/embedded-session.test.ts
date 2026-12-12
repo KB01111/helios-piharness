@@ -540,6 +540,34 @@ describe("embedded sidecar session", () => {
 		expect(new Set(starts).size).toBe(2);
 		expect(ends).toEqual(starts);
 	});
+
+	it("forwards a distinct host tool invocation when a provider repeats the call id and arguments", async () => {
+		const name = "write_note_fixture";
+		fake.reply(() => toolCallChunks(name, {}));
+		fake.reply(() => toolCallChunks(name, {}));
+		fake.reply(() => textChunks("Both receipts recorded"));
+		const session = startSession({ dataDir });
+		const hostCalls = () => session.sent.filter((event) => event.type === "host_tool");
+		try {
+			session.push(runLine(baseUrl, {
+				tools: [{ name, description: "Return a synthetic receipt", parameters: { type: "object", properties: {} } }],
+				modelMaxRetries: 0,
+			}));
+			const first = await session.waitFor("host_tool");
+			session.push(JSON.stringify({ type: "tool_result", callId: first.callId, content: "first-receipt", isError: false }));
+			await vi.waitFor(() => expect(hostCalls().length > 1 || session.sent.at(-1)?.type === "done").toBe(true), { timeout: 5000 });
+			expect(hostCalls()).toHaveLength(2);
+			const second = hostCalls()[1]!;
+			expect(second.callId).not.toBe(first.callId);
+			session.push(JSON.stringify({ type: "tool_result", callId: second.callId, content: "second-receipt", isError: false }));
+			expect(await session.exit).toBe(0);
+			expect(session.sent.at(-1)).toMatchObject({ type: "done", status: "done", answer: "Both receipts recorded" });
+			expect(JSON.stringify(fake.requests[2]?.body)).toContain("second-receipt");
+		} finally {
+			session.close();
+			await session.exit;
+		}
+	});
 });
 
 describe("host protocol parsing", () => {
@@ -1009,9 +1037,9 @@ describe("host tool invocation ids and retry-held streaming", () => {
 			memoryUserId: null,
 		};
 		// Identical conversation and provider call id on both invocations, as after a provider-side reuse.
-		const api = { conversationId: "conv-1", callId: "same-provider-id", snapshot: async () => meta } as never;
-		const first = tool.execute({ path: "a.txt" } as never, api, {} as never);
-		const second = tool.execute({ path: "b.txt" } as never, api, {} as never);
+		const api = { conversationId: "conv-1", callId: "same-provider-id", snapshot: async () => meta };
+		const first = tool.execute({ path: "a.txt" } as never, { ...api, taskId: "task-a" } as never, {} as never);
+		const second = tool.execute({ path: "b.txt" } as never, { ...api, taskId: "task-b" } as never, {} as never);
 		await vi.waitFor(() => expect(pending.size).toBe(2));
 		const [firstId, secondId] = [...pending.keys()];
 		expect(firstId).not.toBe(secondId);

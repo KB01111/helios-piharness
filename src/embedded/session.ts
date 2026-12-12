@@ -359,7 +359,10 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 			retention: false,
 			autoResume: false,
 			registerRealProviders: false,
-			security: { readOnlyTools: request.tools.filter((tool) => tool.readOnly).map((tool) => tool.name) },
+			security: {
+				readOnlyTools: request.tools.filter((tool) => tool.readOnly).map((tool) => tool.name),
+				taskScopedIdempotencyTools: request.tools.map((tool) => tool.name),
+			},
 			config: {
 				mainModel: providerModel,
 				fastModel: providerModel,

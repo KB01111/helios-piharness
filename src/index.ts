@@ -566,6 +566,7 @@ export interface BootstrapHarnessOptions {
 	readonly security?: {
 		readonly extraRedactionPatterns?: readonly SecretPattern[];
 		readonly readOnlyTools?: readonly string[];
+		readonly taskScopedIdempotencyTools?: readonly string[];
 	};
 	/** External MCP servers (lazy discovery + deferred tool registration) merged with `MCP_SERVERS`. */
 	readonly mcpServers?: readonly McpServerConfig[];
@@ -913,6 +914,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 			isReadOnlyTool: (toolName) => mcpRegistry.isToolReadOnly(toolName),
 			isReadOnlyProfile: (profileName) => profileRegistry.isReadOnlyProfile(profileName),
 			idempotencyLedger: toolIdempotencyLedger,
+			taskScopedIdempotencyTools: options.security?.taskScopedIdempotencyTools,
 			isUnsafeReplayTool: (toolName) => registryManager.isUnsafeReplayTool(toolName),
 		}),
 	);

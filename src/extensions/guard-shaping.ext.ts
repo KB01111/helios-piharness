@@ -117,6 +117,8 @@ export interface GuardShapingExtensionOptions {
 	readonly isReadOnlyProfile?: (profile: string) => boolean;
 	/** Generic tool-execution idempotency ledger for `replay: "unsafe"` and mutating MCP tools. */
 	readonly idempotencyLedger?: ToolIdempotencyLedger;
+	/** Tools whose ledger keys follow the durable task instead of the provider's call ID. */
+	readonly taskScopedIdempotencyTools?: readonly string[];
 	/** Predicate returning true when a tool is declared `replay: "unsafe"`. */
 	readonly isUnsafeReplayTool?: (toolName: string) => boolean;
 	/** Optional extra tool names exempt from the generic ledger (manage their own idempotency doc). */
@@ -207,6 +209,9 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 		if (toolName.startsWith("mcp_")) return true;
 		return false;
 	};
+	const taskScopedTools = new Set(options.taskScopedIdempotencyTools);
+	const idempotencyCallId = (name: string, callId: string, taskId: string): string =>
+		taskScopedTools.has(name) ? `task:${taskId}` : callId;
 
 	const buildIdempotencyKey = (
 		tenantId: string,
@@ -227,7 +232,7 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 	// args hash in afterTool can miss the claimed key entirely (e.g. an optional arg present as
 	// explicit `null` originally but omitted after coercion). Stashing the ledger key claimed in
 	// beforeTool lets afterTool commit (and serve replay hits) under that exact key. Conversation
-	// ids are globally unique and tenant-bound (ConversationMetaDoc), so (conversationId, callId)
+	// ids are globally unique and tenant-bound (ConversationMetaDoc), so (conversationId, ledger call ID)
 	// keys the map; the stored ledger key itself carries the tenantId, keeping the ledger
 	// tenant-scoped. Entries are single-use (consumed by afterTool) and the map is bounded.
 	interface IdempotencyHandshake {
@@ -399,7 +404,8 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 
 					// 5. Generic tool-execution idempotency guard for `replay: "unsafe"` and mutating MCP tools
 					if (idempotencyLedger && shouldGuardIdempotency(call.name, callArgs)) {
-						const key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+						const callId = idempotencyCallId(call.name, call.id, String(api.taskId));
+						const key = buildIdempotencyKey(tenantId, String(api.conversationId), callId, call.name, callArgs);
 						const claim = idempotencyLedger.claim<ToolExecutionResult>(key, api.now());
 						if (claim.kind === "claimed") {
 							stashHandshake({ ledgerKey: key });
@@ -430,12 +436,13 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 					}
 
 					const callArgs = (call.arguments ?? {}) as Record<string, unknown>;
+					const callId = idempotencyCallId(call.name, call.id, String(api.taskId));
 					// Consume the beforeTool handshake (single-use; cleaned up here). When present it
 					// supersedes recomputation from these original arguments, whose hash may differ
 					// from the coerced-args hash claimed in beforeTool. Absent (e.g. after a restart),
 					// fall back to recomputing the key below.
 					const handshake = idempotencyLedger
-						? consumeHandshake(String(api.conversationId), call.id)
+						? consumeHandshake(String(api.conversationId), callId)
 						: undefined;
 					const guardedForIdempotency =
 						handshake !== undefined ||
@@ -454,7 +461,7 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 							const tenantId = meta?.tenant.tenantId ?? "default";
 							const key =
 								handshake?.ledgerKey ??
-								buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+								buildIdempotencyKey(tenantId, String(api.conversationId), callId, call.name, callArgs);
 							cached = idempotencyLedger.getCommitted<ToolExecutionResult>(key, api.now());
 						}
 						if (cached) {
@@ -487,7 +494,7 @@ export function createGuardShapingExtension(options: GuardShapingExtensionOption
 							if (!key) {
 								const meta = await api.snapshot(ConversationMetaDoc, api.conversationId, context);
 								const tenantId = meta?.tenant.tenantId ?? "default";
-								key = buildIdempotencyKey(tenantId, String(api.conversationId), call.id, call.name, callArgs);
+								key = buildIdempotencyKey(tenantId, String(api.conversationId), callId, call.name, callArgs);
 							}
 							idempotencyLedger.commit(key, finalResult, api.now());
 						} catch {
