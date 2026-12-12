@@ -13,14 +13,20 @@ concurrency:
 
 jobs:
   verify:
-    name: verify (node ${{ matrix.node }})
-    runs-on: ubuntu-latest
+    name: verify (node ${{ matrix.node }})${{ matrix.suffix }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         # 22.19.0 is the declared engines floor; 24.x is the current line.
         node: ["22.19.0", "24.x"]
+        runner: [ubuntu-latest]
+        include:
+          # The desktop sidecar must drain open Windows pipes on the minimum supported Node.
+          - node: "22.19.0"
+            runner: windows-2022
+            suffix: " on Windows"
     steps:
       - uses: actions/checkout@v7
 
@@ -35,7 +41,7 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Test
+      - name: Build and test
         run: npm test
 
       - name: Eval regression gate
@@ -47,8 +53,6 @@ jobs:
       - name: Held-out memory benchmark gate (lexical)
         run: npm run bench:memory:gate:heldout -- --lexical-only
 
-      - name: Build
-        run: npm run build
 
   audit:
     name: dependency audit

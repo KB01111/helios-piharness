@@ -238,3 +238,9 @@ export function redactSecrets(input: string, options?: SecretRedactionOptions): 
 		categories: Array.from(categories).sort(),
 	};
 }
+
+/** Redact the configured credential before generic patterns can split a match. */
+export function redactConfiguredApiKey(input: string, apiKey?: string): string {
+	const key = apiKey?.trim();
+	return redactSecrets(key ? input.replaceAll(key, "[REDACTED:api_key]") : input).text;
+}
