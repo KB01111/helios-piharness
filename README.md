@@ -21,6 +21,18 @@ Designed to run independently over HTTP/SSE today or embed directly into a large
   - **Loop 3 (`sim-log.ts`, `evals/`):** Append-only Self-Improvement Memory (`sim_log`) storing wins and failed edits, plus trace-replay evaluations with conversation forking (`evolve` vs `held_out` splits & Pareto metrics).
 - **Transport-Agnostic API:** Thin Hono HTTP + native SSE server (`src/transport/http-server.ts`) wrapping `HarnessPort`.
 
+## Helios AI desktop integration
+
+The TypeScript build includes `dist/sidecar.js`. The app starts one process per run and uses the
+versioned JSON-lines protocol in `src/embedded/protocol.ts`. The desktop host owns conversation
+persistence, provider selection, credentials and exact tool approvals. The sidecar sends tool
+requests to the host and uses the host's recorded result. It offers bounded researcher and reviewer
+subagents while standalone tool packs and detached subagents stay outside the desktop session.
+
+Run `npm test -- tests/embedded-session.test.ts` to build the sidecar and exercise streaming,
+host tool results, cancellation and the compiled sidecar under restricted Node permissions. Provider
+tests use a loopback fixture.
+
 ## Quick Start
 
 ```bash

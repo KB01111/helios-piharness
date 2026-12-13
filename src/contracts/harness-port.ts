@@ -36,6 +36,7 @@ export interface AgentProfileSummary {
 	readonly timeoutMs?: number;
 	readonly memoryNamespace?: string;
 }
+export type ThinkingLevelSetting = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface CreateConversationInput {
 	readonly tenant: TenantContext;
@@ -49,6 +50,8 @@ export interface CreateConversationInput {
 	readonly profile?: string;
 	/** Optional MCP server allowlist for this conversation. */
 	readonly allowedMcpServers?: readonly string[];
+	/** Optional reasoning/thinking effort level for reasoning-capable models. */
+	readonly thinkingLevel?: ThinkingLevelSetting;
 }
 
 export interface ConversationInfo {
