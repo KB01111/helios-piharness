@@ -24,6 +24,8 @@ export const EMBEDDED_LIMITS = {
 	maxToolDescriptionChars: 2_000,
 	maxToolResultChars: 200_000,
 	maxTurns: 200,
+	maxHistoryTurns: 200,
+	defaultHistoryChars: 16_000,
 } as const;
 
 export interface HostToolSpec {
@@ -39,7 +41,12 @@ export interface HostToolSpec {
 export interface RunRequest {
 	readonly type: "run";
 	readonly runId: string;
-	/** The user's request, already composed with any quoted earlier conversation by the host. */
+	/** Chat mode omits the agent tool packs. Existing hosts default to agent mode. */
+	readonly mode?: "agent" | "chat";
+	/** Completed exchanges, oldest first. Only supported for isolated chat runs. */
+	readonly history?: readonly { readonly user: string; readonly assistant: string }[];
+	readonly historyChars?: number;
+	/** The current request is never truncated to make room for history. */
 	readonly message: string;
 	/** App-authored instructions appended to the harness's static system prompt. */
 	readonly instructions?: string;
@@ -80,7 +87,7 @@ export type SidecarMessage =
 			readonly name: string;
 			readonly args: Readonly<Record<string, unknown>>;
 	  }
-	| { readonly type: "usage"; readonly input: number; readonly output: number }
+	| { readonly type: "usage"; readonly input: number; readonly output: number; readonly omittedTurns?: number }
 	| {
 			readonly type: "done";
 			readonly status: "done" | "unanswered";
@@ -204,6 +211,30 @@ function parseRun(raw: Record<string, unknown>): RunRequest {
 	const tools = raw.tools === undefined ? [] : raw.tools;
 	if (!Array.isArray(tools)) throw new Error("tools must be an array");
 	if (tools.length > EMBEDDED_LIMITS.maxTools) throw new Error("too many tools");
+	const mode = raw.mode;
+	if (mode !== undefined && mode !== "agent" && mode !== "chat") throw new Error("unsupported run mode");
+	if (mode === "chat" && (tools.length || subagents)) throw new Error("chat mode cannot use tools or subagents");
+	if (mode !== "chat" && (raw.history !== undefined || raw.historyChars !== undefined)) {
+		throw new Error("history requires chat mode");
+	}
+	const historyChars = raw.historyChars;
+	if (historyChars !== undefined && (typeof historyChars !== "number" || !Number.isInteger(historyChars) ||
+		historyChars < 0 || historyChars > EMBEDDED_LIMITS.maxMessageChars)) {
+		throw new Error("historyChars is outside the supported range");
+	}
+	let history: RunRequest["history"];
+	if (raw.history !== undefined) {
+		if (!Array.isArray(raw.history) || raw.history.length > EMBEDDED_LIMITS.maxHistoryTurns) {
+			throw new Error("history must be a bounded array of turns");
+		}
+		history = raw.history.map((turn) => {
+			if (!isRecord(turn)) throw new Error("invalid history turn");
+			const user = str(turn.user, "history.user", EMBEDDED_LIMITS.maxMessageChars);
+			const assistant = str(turn.assistant, "history.assistant", EMBEDDED_LIMITS.maxMessageChars);
+			if (!user.trim() || !assistant.trim()) throw new Error("history requires complete turns");
+			return { user, assistant };
+		});
+	}
 	const parsedTools = tools.map(parseTool);
 	if (new Set(parsedTools.map((tool) => tool.name)).size !== parsedTools.length) {
 		throw new Error("tool names must be unique");
@@ -212,6 +243,9 @@ function parseRun(raw: Record<string, unknown>): RunRequest {
 		type: "run",
 		runId,
 		message,
+		...(mode !== undefined ? { mode } : {}),
+		...(history ? { history } : {}),
+		...(historyChars !== undefined ? { historyChars } : {}),
 		...(instructions !== undefined ? { instructions } : {}),
 		...(maxTurns !== undefined ? { maxTurns } : {}),
 		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),

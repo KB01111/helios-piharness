@@ -33,6 +33,31 @@ Run `npm test -- tests/embedded-session.test.ts` to build the sidecar and exerci
 host tool results, cancellation and the compiled sidecar under restricted Node permissions. Provider
 tests use a loopback fixture.
 
+### Tool-free chat sessions
+
+For conversational models, send `mode: "chat"` with the current message and optional completed exchanges, oldest first. The host retains the transcript. Each run uses a fresh sidecar.
+
+```json
+{
+  "type": "run",
+  "runId": "chat-42",
+  "mode": "chat",
+  "provider": {
+    "id": "local",
+    "api": "openai-completions",
+    "baseUrl": "http://127.0.0.1:11434/v1",
+    "modelId": "qwen2.5:0.5b"
+  },
+  "history": [{"user": "My project is called Moonlight.", "assistant": "Understood."}],
+  "historyChars": 16000,
+  "message": "What is my project called?"
+}
+```
+
+Send the object as one JSON line after `ready`. Chat mode excludes skills, planning, tool search, artifacts and subagents. Nonempty host tools and enabled subagents are rejected. Omitting `mode` retains agent behavior.
+
+The sidecar accepts up to 200 prior exchanges. It keeps the newest complete pairs that fit the history budget (16,000 UTF-16 code units by default, zero to omit all history) and the combined 400,000-unit message limit. The current question stays intact. Size the budget for your model’s context window. When history is supplied, the `usage` event reports `omittedTurns`. The provider receives distinct user and assistant messages. Older sidecars ignore optional fields, so deploy a compatible build before relying on chat mode.
+
 ## Quick Start
 
 ```bash

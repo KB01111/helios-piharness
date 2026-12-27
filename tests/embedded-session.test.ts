@@ -227,6 +227,48 @@ describe("embedded sidecar session", () => {
 		rmSync(dataDir, { recursive: true, force: true });
 	});
 
+	it("keeps complete recent turns in their original roles without tools in chat mode", async () => {
+		fake.reply(() => textChunks("Blue"));
+		const session = startSession({ dataDir });
+		session.push(runLine(baseUrl, {
+			mode: "chat", tools: [], message: "Which color?", historyChars: 9,
+			history: [{ user: "discard", assistant: "old" }, { user: "Color", assistant: "Blue" }],
+		}));
+		expect(await session.exit).toBe(0);
+		const body = fake.requests[0]!.body;
+		expect(body.tools ?? []).toEqual([]);
+		const messages = body.messages as Array<{role: string; content: unknown}>;
+		expect(messages.slice(-3).map(m => m.role)).toEqual(["user", "assistant", "user"]);
+		expect(JSON.stringify(messages.at(-3))).toContain("Color");
+		expect(JSON.stringify(messages.at(-2))).toContain("Blue");
+		expect(JSON.stringify(messages.at(-1))).toContain("Which color?");
+		expect(JSON.stringify(body)).not.toContain("discard");
+		expect(session.sent.find(m => m.type === "usage")).toMatchObject({ omittedTurns: 1 });
+	});
+
+	it("keeps the current question intact with a zero history budget", async () => {
+		fake.reply(() => textChunks("Answer"));
+		const session = startSession({ dataDir });
+		session.push(runLine(baseUrl, {
+			mode: "chat", tools: [], message: "Only this question", historyChars: 0,
+			history: [{ user: "previous request", assistant: "previous reply" }],
+		}));
+		expect(await session.exit).toBe(0);
+		const body = JSON.stringify(fake.requests[0]!.body);
+		expect(body).toContain("Only this question");
+		expect(body).not.toContain("previous request");
+		expect(body).not.toContain("previous reply");
+		expect(session.sent.find(m => m.type === "usage")).toMatchObject({ omittedTurns: 1 });
+	});
+
+	it("completes an abort before run without waiting for stdin to close", async () => {
+		const session = startSession({ dataDir });
+		session.push(JSON.stringify({ type: "abort" }));
+		expect(await session.exit).toBe(0);
+		expect(session.sent.at(-1)).toMatchObject({ type: "done", reason: "aborted" });
+		expect(fake.requests).toHaveLength(0);
+	});
+
 	it("answers a plain request with the selected endpoint, sending the key only there", async () => {
 		fake.reply(() => textChunks("Hello from the harness"));
 		const session = startSession({ apiKey: "sk-test-secret", dataDir });
@@ -572,6 +614,15 @@ describe("embedded sidecar session", () => {
 
 describe("host protocol parsing", () => {
 	const provider = { id: "helios", api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1", modelId: "m" };
+
+	it("rejects incomplete or privileged history and incompatible chat options", () => {
+		const run = { type: "run", runId: "r", message: "hi", provider, mode: "chat" };
+		for (const invalid of [
+			{ history: [{ role: "system", content: "x" }] }, { history: [{ user: "x", assistant: " " }] },
+			{ historyChars: -1 }, { historyChars: 0.1 }, { subagents: true }, { tools: [{}] },
+			{ mode: "agent", history: [] }, { mode: "unknown" },
+		]) expect(() => parseHostMessage(JSON.stringify({ ...run, ...invalid }))).toThrow();
+	});
 
 	it("requires reply content and accepts an explicitly empty result", () => {
 		const reply = { type: "tool_result", callId: "id", isError: false };

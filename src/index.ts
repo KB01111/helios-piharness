@@ -475,6 +475,8 @@ export interface BootstrapHarnessOptions {
 	 * built-in providers; point `config.mainModel` / `config.fastModel` at `customProviderModelSpec(...)` to use it.
 	 */
 	readonly customProvider?: CustomProviderConfig;
+	/** Reserved for an isolated, single-conversation chat sidecar. */
+	readonly embeddedChat?: { readonly history: readonly { readonly user: string; readonly assistant: string }[] };
 	/**
 	 * When true (local single-user desktop sidecar only), return secret-redacted failure details instead of
 	 * collapsing them via `clientSafeDetail`. Always false for network/HTTP servers.
@@ -735,7 +737,7 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 	if (options.mockMainHandler) catalog.testModel.setDefaultMainHandler(options.mockMainHandler);
 	if (options.customProvider) {
 		try {
-			registerCustomProvider(catalog.models, options.customProvider);
+			registerCustomProvider(catalog.models, options.customProvider, options.embeddedChat?.history);
 		} catch (error) {
 			appDb.close();
 			throw error;
@@ -973,8 +975,8 @@ export async function bootstrapHarness(options: BootstrapHarnessOptions = {}): P
 		consolidationRetry: options.consolidationRetry,
 	});
 	registryManager.installCoreExtension(sleepCycle.extension);
-	registryManager.installCoreExtension(createSkillsLoaderExtension(capabilities));
-	if (config.toolSearchEnabled) {
+	if (!options.embeddedChat) registryManager.installCoreExtension(createSkillsLoaderExtension(capabilities));
+	if (!options.embeddedChat && config.toolSearchEnabled) {
 		registryManager.installCoreExtension(createToolSearchExtension());
 	}
 	if (mcpRegistry.hasServers()) {

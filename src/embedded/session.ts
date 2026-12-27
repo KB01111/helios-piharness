@@ -304,6 +304,10 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 			for await (const line of options.lines) {
 				if (!line.trim()) continue;
 				handle(parseHostMessage(line));
+				if (!runStarted && abort.signal.aborted) {
+					write({ type: "done", status: "unanswered", answer: "", reason: "aborted" });
+					return;
+				}
 			}
 		} catch (error) {
 			protocolError = `Invalid host message: ${error instanceof Error ? error.message : "unknown error"}`;
@@ -327,15 +331,29 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 	let runtime: BootstrappedHarness | undefined;
 	try {
 		validateCustomProvider({ ...request.provider, apiKey: undefined });
-		const provider = { ...request.provider, ...(options.apiKey ? { apiKey: options.apiKey } : {}) };
+		const chat = request.mode === "chat";
+		const history = request.history ?? [];
+		let remaining = Math.min(request.historyChars ?? EMBEDDED_LIMITS.defaultHistoryChars,
+			EMBEDDED_LIMITS.maxMessageChars - request.message.length);
+		let omittedTurns = history.length;
+		while (omittedTurns > 0) {
+			const turn = history[omittedTurns - 1]!;
+			remaining -= turn.user.length + turn.assistant.length;
+			if (remaining < 0) break;
+			omittedTurns--;
+		}
+		const provider = {
+			...request.provider,
+			...(options.apiKey ? { apiKey: options.apiKey } : {}),
+		};
 		if (request.thinkingLevel !== undefined) validateCustomThinkingLevel(provider, request.thinkingLevel);
 		const providerModel = customProviderModelSpec(provider);
 		const hostPack = createHostToolPack(request.tools, bridge);
 		const artifactsDir = path.join(options.dataDir, "artifacts");
 		mkdirSync(artifactsDir, { recursive: true });
 
-		const subagentsEnabled = request.subagents ?? true;
-		const enabledToolPacks = [
+		const subagentsEnabled = !chat && (request.subagents ?? true);
+		const enabledToolPacks = chat ? [] : [
 			...BUILT_IN_PACKS_BASE,
 			...(subagentsEnabled ? ["subagents"] : []),
 			...(request.tools.length > 0 ? [HOST_TOOL_PACK_NAME] : []),
@@ -349,7 +367,10 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 		runtime = await bootstrapHarness({
 			customProvider: provider,
 			extraToolPacks: [hostPack],
-			staticSystemPrompt: EMBEDDED_STATIC_SYSTEM_PROMPT,
+			staticSystemPrompt: chat
+				? "Answer the current user directly. Use earlier turns for context. No tools are available."
+				: EMBEDDED_STATIC_SYSTEM_PROMPT,
+			...(chat ? { applyActiveImprovements: false, embeddedChat: { history: history.slice(omittedTurns) } } : {}),
 			exposeFailureDetail: true,
 			allowBackgroundSubagents: false,
 			profileRegistry,
@@ -372,7 +393,7 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 				piDbPath: ":memory:",
 				appDbPath: ":memory:",
 				artifactsDir,
-				skillsDir: options.skillsDir,
+				skillsDir: chat ? path.join(options.dataDir, "empty-skills") : options.skillsDir,
 				codemodeEnabled: false,
 				verifierEnabled: false,
 				personalToolsEnabled: false,
@@ -472,7 +493,7 @@ export async function runEmbeddedSession(options: EmbeddedSessionOptions): Promi
 		forwarder.flushOpenTools();
 		const usage = totalUsage(await harness.getUsage());
 		if (protocolError) throw new Error(protocolError);
-		write({ type: "usage", ...usage });
+		write({ type: "usage", ...usage, ...(request.history ? { omittedTurns } : {}) });
 		const cancelled = inputClosed || (settled.status === "unanswered" && settled.reason === "aborted");
 		write({
 			type: "done",
