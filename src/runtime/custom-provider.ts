@@ -4,7 +4,7 @@ import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.l
 import { createProvider, getSupportedThinkingLevels, type MutableModels } from "@earendil-works/pi-ai/models";
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
-import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import type { Api, Model, ThinkingLevelMap, Message, TranscriptContext } from "@earendil-works/pi-ai";
 import type { ModelSpec, ThinkingLevelSetting } from "../contracts/harness-port.js";
 
 /**
@@ -126,7 +126,11 @@ export function validateCustomThinkingLevel(config: CustomProviderConfig, level:
 }
 
 /** Registers the provider and its single model on `models`. */
-export function registerCustomProvider(models: MutableModels, config: CustomProviderConfig): void {
+export function registerCustomProvider(
+	models: MutableModels,
+	config: CustomProviderConfig,
+	chatHistory?: readonly { readonly user: string; readonly assistant: string }[],
+): void {
 	validateCustomProvider(config);
 	// `setProvider` is an upsert: refuse to silently replace a built-in or previously registered provider.
 	if (models.getProvider(config.id) !== undefined) {
@@ -158,18 +162,40 @@ export function registerCustomProvider(models: MutableModels, config: CustomProv
 		...options,
 		fetch: fetchSelected,
 	});
+	// Keep system sections first. Copy the transcript so retries never prepend history twice.
+	const withHistory = (context: TranscriptContext): TranscriptContext => {
+		if (!chatHistory?.length) return context;
+		const history: Message[] = [];
+		for (const turn of chatHistory) {
+			history.push(
+				{ role: "user", content: turn.user, timestamp: 0 },
+				{
+					role: "assistant", content: [{ type: "text", text: turn.assistant }],
+					api: config.api, provider: config.id, model: config.modelId, timestamp: 0, stopReason: "stop",
+					usage: {
+						input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				},
+			);
+		}
+		const messages = [...context.messages];
+		const start = messages.findIndex((message) => message.role !== "system");
+		messages.splice(start < 0 ? messages.length : start, 0, ...history);
+		return { ...context, messages };
+	};
 	const streams = {
 		...baseStreams,
 		stream: (model: never, context: never, options?: Record<string, unknown>) =>
-			(baseStreams.stream as (m: never, c: never, o?: Record<string, unknown>) => unknown)(
-				model, context, requestOptions(options),
+			(baseStreams.stream as (m: never, c: TranscriptContext, o?: Record<string, unknown>) => unknown)(
+				model, withHistory(context), requestOptions(options),
 			) as never,
 		streamSimple: (model: never, context: never, options?: Record<string, unknown>) => {
 			if (typeof options?.reasoning === "string") {
 				assertThinkingLevel(model, options.reasoning as ThinkingLevelSetting);
 			}
-			return (baseStreams.streamSimple as (m: never, c: never, o?: Record<string, unknown>) => unknown)(
-				model, context, requestOptions(options),
+			return (baseStreams.streamSimple as (m: never, c: TranscriptContext, o?: Record<string, unknown>) => unknown)(
+				model, withHistory(context), requestOptions(options),
 			) as never;
 		},
 	};
