@@ -2,6 +2,22 @@
 
 # Helios-PIHarness
 
+## Optional Freefall tasks for embedded hosts
+
+Import `createFreefall` and `freefallTools` from `helios-piharness/freefall` after building.
+Run [Freefall](https://github.com/walidboulanouar/freefall) separately with a random
+`FREEFALL_MCP_TOKEN` (at least 32 printable ASCII characters without spaces) and
+`freefall mcp --http 127.0.0.1:8766`. The host calls `createFreefall(token, port)` once
+per agent session and adds `freefallTools` to the host tool list. Dispatch each matching
+host request with `await call(name, args, approve, signal)`. The host's asynchronous
+`approve(detail)` must display the operation and return true only for explicit consent.
+Return objects with an `error` field as failed tool results. Never send the token to Pi.
+
+The adapter exposes start, list, status and stop. Freefall owns app permissions,
+mode and provider settings. Cancelling an HTTP request does not stop a running task.
+Use Freefall's stop control for immediate cancellation. Do not retry an uncertain start
+without checking the task list first. Tool-free chat needs no Freefall configuration.
+
 Standalone TypeScript backend agent harness and durable runtime powered by **`@earendil-works/pi-durable`**.
 
 Designed to run independently over HTTP/SSE today or embed directly into a larger LLM application via `HarnessPort` with **zero leakage of Pi internals outside `src/runtime/`, `src/harness/`, `src/extensions/`, and `src/tools/`**.
