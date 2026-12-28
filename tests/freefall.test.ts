@@ -4,6 +4,20 @@ import { createHostToolPack } from "../src/embedded/host-tools.js";
 
 const token = "a".repeat(32);
 const signal = new AbortController().signal;
+it("aborts pending approval before network access", async () => {
+	const controller = new AbortController();
+	const pending = createFreefall(token)("freefall_tasks", {}, () => new Promise(() => {}), controller.signal);
+	controller.abort();
+	await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+});
+
+it("redacts escaped credentials before measuring structured results", async () => {
+	const secret = token + '"\\';
+	vi.stubGlobal("fetch", async () => Response.json({ result: { structuredContent: { value: secret.repeat(260) } } }));
+	const reply = await createFreefall(secret)("freefall_tasks", {}, async () => true, signal);
+	expect(reply.result).not.toContain(token);
+	expect(reply.truncated).toBe(false);
+});
 afterEach(() => { vi.unstubAllGlobals(); });
 
 it("registers only task-level tools and fails closed before contacting Freefall", async () => {
